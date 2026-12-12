@@ -71,7 +71,7 @@ function fixture(url) {
 
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 let delayMs = 0;
-let failing = false;
+let failing = 0; // HTTP status every upstream answers with, 0 = healthy
 let upstreamCalls = 0;
 
 async function outboundService(request) {
@@ -80,7 +80,7 @@ async function outboundService(request) {
   if (url.pathname.startsWith('/fonts/og/')) return new Response(readFileSync(path.join(project, 'public', url.pathname)));
   upstreamCalls++;
   if (delayMs) await sleep(delayMs);
-  if (failing) return new Response('down', { status: 503 });
+  if (failing) return new Response('down', { status: failing });
   const body = fixture(request.url);
   return body ? Response.json(body) : new Response('nf', { status: 404 });
 }
@@ -157,11 +157,23 @@ await withIsolate(async (base) => {
 
 await withIsolate(async (base) => {
   delayMs = 0;
-  failing = true;
+  failing = 503;
   const down = await get(base, '/es/pokemon/pikachu/');
-  failing = false;
+  failing = 0;
   const back = await get(base, '/es/pokemon/pikachu/');
   check(down.status === 503 && back.status === 200, `upstream down -> ${down.status}, recovered -> ${back.status}`);
+});
+
+// Concurrent requests hitting a fast failure (PokeAPI rate limit) must not
+// poison the isolate either: this needs no visitor to leave.
+await withIsolate(async (base) => {
+  delayMs = 0;
+  failing = 429;
+  await Promise.all([get(base, '/es/pokemon/pikachu/'), get(base, '/es/pokemon/pikachu/')]);
+  failing = 0;
+  await sleep(1500);
+  const next = await get(base, '/es/pokemon/pikachu/');
+  check(next.status === 200, `after 2 concurrent 429s -> ${show(next)}`);
 });
 
 console.log(failures ? `\n${failures} check(s) failed` : '\nall checks passed');
