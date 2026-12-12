@@ -1,0 +1,19 @@
+[Unit]
+Description=Pokepedia availability check (through Globalping) of %i
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+# One unprivileged user for every instance, so they share the state directory.
+User=pokepedia-probe
+DynamicUser=yes
+StateDirectory=pokepedia-monitor
+Environment=MONITOR_HOST=%i MONITOR_DIR=/var/lib/pokepedia-monitor/%i
+EnvironmentFile=-/etc/pokepedia-monitor.env
+ExecStart=/usr/bin/env node /opt/pokepedia-monitor/probe.mjs global
+# 1 = the check ran and found a problem; it is not a unit failure.
+SuccessExitStatus=1
+TimeoutStartSec=240
+ProtectHome=yes
+NoNewPrivileges=yes

@@ -63,13 +63,46 @@ describe('Showdown dataset caching', () => {
     expect(calls).toHaveLength(1);
   });
 
-  it('memory cache: many lookups in one isolate are one network fetch', async () => {
+  it('memory cache: once loaded, further lookups in the isolate cost no network', async () => {
     fakeEdge();
     const calls = net(() => ({ status: 200, body: JSON.stringify(DEX) }));
     const { getShowdownPokemon, getSmogonDataBatch } = await fresh();
-    await Promise.all([getShowdownPokemon('garchomp'), getShowdownPokemon('garchomp'), getSmogonDataBatch(['garchomp'])]);
     await getShowdownPokemon('garchomp');
+    await Promise.all([getShowdownPokemon('garchomp'), getSmogonDataBatch(['garchomp'])]);
     expect(calls).toHaveLength(1);
+  });
+
+  // Regression (P0): a pending download must not be shared between requests —
+  // if the visitor who started it leaves, it may never settle on Workers.
+  it('a download that never settles does not block later lookups', async () => {
+    fakeEdge();
+    let call = 0;
+    vi.stubGlobal('fetch', vi.fn(() =>
+      ++call === 1 ? new Promise<Response>(() => {}) : Promise.resolve(new Response(JSON.stringify(DEX), { status: 200 }))
+    ));
+    const { getShowdownPokemon } = await fresh();
+    void getShowdownPokemon('garchomp');
+    expect((await getShowdownPokemon('garchomp'))?.tier).toBe('OU');
+  });
+
+  it('a slow failed download uses the copy another request obtained meanwhile', async () => {
+    fakeEdge();
+    let release!: () => void;
+    const gate = new Promise<void>((resolve) => (release = resolve));
+    let call = 0;
+    vi.stubGlobal('fetch', vi.fn(async () => {
+      if (++call === 1) {
+        await gate;
+        return new Response('down', { status: 503 });
+      }
+      return new Response(JSON.stringify(DEX), { status: 200 });
+    }));
+    const { getShowdownPokemon } = await fresh();
+    const slow = getShowdownPokemon('garchomp');
+    await vi.waitFor(() => expect(call).toBe(1));
+    expect((await getShowdownPokemon('garchomp'))?.tier).toBe('OU');
+    release();
+    expect((await slow)?.tier).toBe('OU');
   });
 
   it('never caches a bad body: 503, a JSON error object, or non-JSON', async () => {

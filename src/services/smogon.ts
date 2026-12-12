@@ -27,7 +27,6 @@ import { fetchWithTimeout, logUpstream, type UpstreamProvider } from './upstream
 // never renewed by reading, promoting or re-serving a copy: every age check
 // below is measured from it.
 const cache = new Map<string, { data: any, cachedAt: number }>();
-const inflight = new Map<string, Promise<any>>();
 const CACHE_TTL = 1000 * 60 * 60 * 24;
 const EDGE_FRESH_MS = 1000 * 60 * 60 * 6;
 // Absolute limit: no copy older than this is EVER served, in any layer, even
@@ -101,56 +100,46 @@ async function fetchDataset<T>(url: string, provider: UpstreamProvider, validate
     const cached = cache.get(url);
     if (cached && ageOf(cached.cachedAt) < CACHE_TTL) return cached.data;
 
-    const pending = inflight.get(url);
-    if (pending) return pending as Promise<T | null>;
+    // No pending promise is shared between requests (see the note on the
+    // PokeAPI cache in services/pokeapi.ts): only resolved datasets are.
+    const edge = await edgeRead(url, validate);
+    if (edge?.fresh) {
+        cache.set(url, { data: edge.data, cachedAt: edge.cachedAt });
+        return edge.data;
+    }
 
-    const load = (async (): Promise<T | null> => {
-        const edge = await edgeRead(url, validate);
-        if (edge?.fresh) {
-            // (inflight is released below: the early return must not leave a
-            // settled promise registered, or later requests would reuse it
-            // forever instead of re-checking the copy's age.)
-            inflight.delete(url);
-            cache.set(url, { data: edge.data, cachedAt: edge.cachedAt });
-            return edge.data;
-        }
+    const started = Date.now();
+    try {
+        const response = await fetchWithTimeout(url, provider);
+        if (!response.ok) throw Object.assign(new Error(`HTTP ${response.status}`), { status: response.status });
 
-        const started = Date.now();
-        try {
-            const response = await fetchWithTimeout(url, provider);
-            if (!response.ok) throw Object.assign(new Error(`HTTP ${response.status}`), { status: response.status });
+        // Verificación de Content-Length antes de descargar el cuerpo si es posible
+        const contentLength = response.headers.get('content-length');
+        if (contentLength && parseInt(contentLength) > MAX_DATASET_BYTES) throw new Error('dataset too large (header)');
 
-            // Verificación de Content-Length antes de descargar el cuerpo si es posible
-            const contentLength = response.headers.get('content-length');
-            if (contentLength && parseInt(contentLength) > MAX_DATASET_BYTES) throw new Error('dataset too large (header)');
+        const text = await response.text();
+        if (text.length > MAX_DATASET_BYTES) throw new Error('dataset too large (body)');
 
-            const text = await response.text();
-            if (text.length > MAX_DATASET_BYTES) throw new Error('dataset too large (body)');
+        const data = parseDataset(text);
+        if (!validate(data)) throw new Error('dataset failed validation');
 
-            const data = parseDataset(text);
-            if (!validate(data)) throw new Error('dataset failed validation');
-
-            const cachedAt = Date.now();
-            cache.set(url, { data, cachedAt });
-            await edgeWrite(url, text, cachedAt);
-            return data;
-        } catch (e) {
-            const error = e as Error & { status?: number };
-            logUpstream({ event: 'upstream_error', url, status: error.status, ms: Date.now() - started, error: error.name });
-            // Stale fallback: the freshest valid copy that is still inside the
-            // absolute limit, measured from its real origin time.
-            const candidates = [edge && { data: edge.data, cachedAt: edge.cachedAt }, cached].filter(
-                (c): c is { data: any, cachedAt: number } => !!c && ageOf(c.cachedAt) <= MAX_STALE_MS
-            );
-            const stale = candidates.sort((a, b) => b.cachedAt - a.cachedAt)[0]?.data ?? null;
-            if (stale) logUpstream({ event: 'upstream_stale', url });
-            return stale;
-        } finally {
-            inflight.delete(url);
-        }
-    })();
-    inflight.set(url, load);
-    return load;
+        const cachedAt = Date.now();
+        cache.set(url, { data, cachedAt });
+        await edgeWrite(url, text, cachedAt);
+        return data;
+    } catch (e) {
+        const error = e as Error & { status?: number };
+        logUpstream({ event: 'upstream_error', url, status: error.status, ms: Date.now() - started, error: error.name });
+        // Stale fallback: the freshest valid copy that is still inside the
+        // absolute limit, measured from its real origin time. Memory is read
+        // again: another request may have filled it while this one failed.
+        const candidates = [edge && { data: edge.data, cachedAt: edge.cachedAt }, cache.get(url)].filter(
+            (c): c is { data: any, cachedAt: number } => !!c && ageOf(c.cachedAt) <= MAX_STALE_MS
+        );
+        const stale = candidates.sort((a, b) => b.cachedAt - a.cachedAt)[0]?.data ?? null;
+        if (stale) logUpstream({ event: 'upstream_stale', url });
+        return stale;
+    }
 }
 
 const POKEDEX_URL = 'https://play.pokemonshowdown.com/data/pokedex.json';

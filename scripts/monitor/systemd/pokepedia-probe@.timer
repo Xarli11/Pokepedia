@@ -1,0 +1,10 @@
+[Unit]
+Description=Every 5 minutes: check %i from this line
+
+[Timer]
+OnBootSec=1min
+OnCalendar=*:0/5
+RandomizedDelaySec=20
+
+[Install]
+WantedBy=timers.target

@@ -17,8 +17,28 @@ function parsePreferredLang(acceptLang: string): string {
     return 'es';
 }
 
+/**
+ * Hosts that serve the same site but must never be indexed: the experimental
+ * subdomain and Cloudflare's *.pages.dev names. They are still crawlable
+ * (robots.txt allows everything) so a crawler can read the header, and their
+ * canonicals keep pointing at pokepedia.app. An explicit list on purpose: a
+ * rule of the form "anything but the apex" could one day de-index production.
+ */
+export function isNoindexHost(hostname: string): boolean {
+    return hostname === 'test.pokepedia.app' || hostname.endsWith('.pages.dev');
+}
+
 export async function onRequest(context: APIContext, next: MiddlewareNext) {
     const url = new URL(context.request.url);
+    const response = await handleRequest(context, next, url);
+    if (!isNoindexHost(url.hostname)) return response;
+    // Copy: a response served from the Cache API has immutable headers.
+    const copy = new Response(response.body, response);
+    copy.headers.set('X-Robots-Tag', 'noindex');
+    return copy;
+}
+
+async function handleRequest(context: APIContext, next: MiddlewareNext, url: URL) {
 
     if (url.pathname === '/' || url.pathname === '') {
         const acceptLang = context.request.headers.get('accept-language') || '';
