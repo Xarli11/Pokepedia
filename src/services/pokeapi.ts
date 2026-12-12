@@ -213,8 +213,8 @@ export interface AbilityDetail {
 }
 
 /**
- * PokeAPI fetch layer: one place for timeout, bounded retry, in-flight
- * de-duplication, the per-isolate cache and stale-on-error.
+ * PokeAPI fetch layer: one place for timeout, bounded retry, the per-isolate
+ * cache and stale-on-error.
  *
  * Cache policy (in-memory, one Cloudflare Workers isolate; nothing is
  * shared across isolates or persisted):
@@ -233,13 +233,17 @@ export interface AbilityDetail {
  *    the error propagates untouched (503 by src/middleware.ts).
  *  - bounded: LRU capped at CACHE_MAX_ENTRIES so a long-lived isolate
  *    cannot grow without limit (full pokemon/{id} objects are ~300 KB).
- *  - in-flight de-duplication: concurrent identical requests share one
- *    fetch (e.g. two evolution requirements naming the same item).
+ *  - only RESOLVED data is shared between requests, never a pending promise.
+ *    On Workers a fetch belongs to the request that started it: when that
+ *    visitor disconnects, its promise may never settle, and every later
+ *    request awaiting it hung until the isolate was recycled. Concurrent
+ *    requests for an uncached URL therefore each fetch it. A render that
+ *    would ask for one URL many times de-duplicates locally, in a map that
+ *    lives only as long as that render (see EvolutionChain.astro).
  */
 // timestamp: freshness clock (pushed forward when a stale copy is re-served);
 // storedAt: when the data was really fetched, which bounds how stale it may get.
 const cache = new Map<string, { data: any, timestamp: number, storedAt?: number }>();
-const inflight = new Map<string, Promise<any>>();
 const CACHE_TTL = 1000 * 60 * 60 * 24; // 24 Hours
 const STALE_MAX_AGE_MS = 1000 * 60 * 60 * 24 * 7;
 const STALE_RETRY_MS = 1000 * 60;
@@ -341,34 +345,27 @@ async function fetchWithCache<T>(url: string, { ttl = CACHE_TTL, invalidIdIsNotF
         return cached.data;
     }
 
-    // The 400-is-NotFound flag changes how a failure is classified, so it is
-    // part of the in-flight key: a primary lookup never shares a promise
-    // with (and inherits the errors of) a secondary one.
-    const flightKey = invalidIdIsNotFound ? `${key}|entity` : key;
-    const pending = inflight.get(flightKey);
-    if (pending) return pending as Promise<T>;
-
-    const load = (async () => {
-        try {
-            const raw = await requestJson<T>(url, invalidIdIsNotFound);
-            const data = transform ? transform(raw) : raw;
-            cacheSet(key, data, Date.now());
-            return data as T;
-        } catch (error) {
-            if (error instanceof UpstreamError && cached && now - (cached.storedAt ?? cached.timestamp) < STALE_MAX_AGE_MS) {
+    try {
+        const raw = await requestJson<T>(url, invalidIdIsNotFound);
+        const data = transform ? transform(raw) : raw;
+        cacheSet(key, data, Date.now());
+        return data as T;
+    } catch (error) {
+        if (error instanceof UpstreamError) {
+            // Another request may have refreshed this key while ours was
+            // failing: use that copy, never overwrite it with our older one.
+            const current = cache.get(key);
+            if (current && Date.now() - current.timestamp < ttl) return current.data;
+            if (cached && now - (cached.storedAt ?? cached.timestamp) < STALE_MAX_AGE_MS) {
                 logUpstream({ event: 'upstream_stale', url, status: error.status, error: error.name });
                 // Serve the last valid copy and don't hammer a failing upstream:
                 // it counts as fresh for STALE_RETRY_MS.
                 cacheSet(key, cached.data, Date.now() - ttl + STALE_RETRY_MS, cached.storedAt ?? cached.timestamp);
                 return cached.data as T;
             }
-            throw error;
-        } finally {
-            inflight.delete(flightKey);
         }
-    })();
-    inflight.set(flightKey, load);
-    return load;
+        throw error;
+    }
 }
 
 /**

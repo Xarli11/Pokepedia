@@ -7,9 +7,11 @@ interface Props {
     chain: any; 
     lang: string;
     isRoot?: boolean;
+    /** Created by the root node and handed down; never pass it from outside. */
+    lookups?: Map<string, Promise<any>>;
 }
 
-const { chain, lang = 'es', isRoot = true } = Astro.props;
+const { chain, lang = 'es', isRoot = true, lookups = new Map<string, Promise<any>>() } = Astro.props;
 
 const t = uiTranslations[lang] || uiTranslations.es;
 const et = evolutionTranslations[lang] || evolutionTranslations.es;
@@ -18,12 +20,22 @@ const tt = typeTranslations[lang] || typeTranslations.es;
 const node = chain ? (isRoot ? chain.chain : chain) : null;
 const isValid = Boolean(node && node.species);
 
+// One request per URL per render: a chain names the same item or location in
+// many evolution details (Alcremie: 7 items x 9). The map lives only as long
+// as this render, so no pending fetch is ever shared between requests.
+function lookup(url: string): Promise<any> {
+    let pending = lookups.get(url);
+    if (!pending) {
+        pending = fetchPokeApiCached<any>(url);
+        lookups.set(url, pending);
+    }
+    return pending;
+}
+
 async function getTranslation(url: string) {
     if (!url) return null;
     try {
-        // Cached, timed and de-duplicated (the same item/location is often named
-        // by several evolution details): it used to be a bare fetch per mention.
-        const data = await fetchPokeApiCached<any>(url);
+        const data = await lookup(url);
         let name = getLocalizedName(data.names, lang);
         
         if (!name && lang === 'es') {
@@ -131,7 +143,7 @@ if (isValid) {
                                     <svg class="w-6 h-6" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M9 5l7 7-7 7"></path></svg>
                                 </div>
                             </div>
-                            <Astro.self chain={evo.node} lang={lang} isRoot={false} />
+                            <Astro.self chain={evo.node} lang={lang} isRoot={false} lookups={lookups} />
                         </div>
                     ))}
                 </div>
