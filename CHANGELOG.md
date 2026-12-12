@@ -4,6 +4,9 @@ All notable changes to Pokepedia are documented in this file.
 
 ## [Unreleased]
 
+### Fixed
+- A visitor leaving while a page was still loading could leave that page (and others sharing its data) hanging for later visitors served by the same Worker isolate. Pending PokeAPI and Showdown/Smogon requests are no longer shared between requests; only resolved data is. Evolution chains now de-duplicate their lookups within one render.
+
 ## [0.15.0] - 2026-09-28
 
 Closes Phase 2 (the factual encyclopedia): entity relations, Game Context,

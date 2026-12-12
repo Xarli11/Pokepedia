@@ -153,22 +153,82 @@ describe('cache safety', () => {
     expect(calls.map((c) => c.url)).toEqual([`${API}/move/surf`, `${API}/move/dive`]);
   });
 
-  it('concurrent identical requests share ONE upstream fetch (in-flight dedupe)', async () => {
+  it('once resolved, concurrent callers are served from the cache', async () => {
     const calls = script([{ status: 200, body: { name: 'static', names: [], flavor_text_entries: [], effect_entries: [], pokemon: [] } }]);
     const { getAbilityDetail } = await fresh();
     const url = `${API}/ability/9/`;
+    await getAbilityDetail(url);
     await Promise.all([getAbilityDetail(url), getAbilityDetail(url), getAbilityDetail(url)]);
     expect(calls).toHaveLength(1);
   });
+});
 
-  it('a failure in flight is shared by concurrent callers but not remembered afterwards', async () => {
-    const calls = script([{ status: 429 }, { status: 200, body: { name: 'static', names: [], flavor_text_entries: [], effect_entries: [], pokemon: [] } }]);
-    const { getAbilityDetail } = await fresh();
-    const url = `${API}/ability/9/`;
-    const settled = await Promise.allSettled([getAbilityDetail(url), getAbilityDetail(url)]);
-    expect(settled.every((r) => r.status === 'rejected')).toBe(true);
-    expect(calls).toHaveLength(1);
-    await expect(getAbilityDetail(url)).resolves.toMatchObject({ name: 'static' });
+// Regression (P0): pending promises used to be shared between requests. On
+// Workers, a visitor disconnecting leaves their fetch unsettled forever, and
+// everyone awaiting the shared promise hung with it. A fetch that never
+// settles stands in for that here; workerd itself is exercised by
+// `npm run test:workerd`.
+describe('no pending I/O is shared between requests', () => {
+  const body = { name: 'surf', names: [], flavor_text_entries: [] };
+
+  it('an abandoned lookup does not block the next caller, nor later ones', async () => {
+    const calls = script([{ hang: true }, { status: 200, body }]);
+    const { getMoveDetailByName } = await fresh();
+    void getMoveDetailByName('surf').catch(() => {});
+    await expect(getMoveDetailByName('surf')).resolves.toMatchObject({ name: 'surf' });
+    await expect(getMoveDetailByName('surf')).resolves.toMatchObject({ name: 'surf' });
+    expect(calls).toHaveLength(2);
+  });
+
+  it('concurrent callers on a cold cache each own their fetch', async () => {
+    const calls = script([{ status: 200, body }]);
+    const { getMoveDetailByName } = await fresh();
+    await Promise.all([getMoveDetailByName('surf'), getMoveDetailByName('surf'), getMoveDetailByName('surf')]);
+    expect(calls).toHaveLength(3);
+  });
+
+  it('one caller failing does not fail a concurrent one', async () => {
+    script([{ status: 429 }, { status: 200, body }]);
+    const { getMoveDetailByName } = await fresh();
+    const [a, b] = await Promise.allSettled([getMoveDetailByName('surf'), getMoveDetailByName('surf')]);
+    expect(a.status).toBe('rejected');
+    expect(b.status).toBe('fulfilled');
+  });
+
+  it('concurrent failures all reject and none of them is remembered', async () => {
+    const calls = script([{ status: 429 }, { status: 429 }, { status: 200, body }]);
+    const { getMoveDetailByName } = await fresh();
+    const settled = await Promise.allSettled([getMoveDetailByName('surf'), getMoveDetailByName('surf')]);
+    expect(settled.map((r) => r.status)).toEqual(['rejected', 'rejected']);
+    await expect(getMoveDetailByName('surf')).resolves.toMatchObject({ name: 'surf' });
+    expect(calls).toHaveLength(3);
+  });
+
+  it('a slow failure does not overwrite a newer copy with the stale one', async () => {
+    vi.useFakeTimers({ toFake: ['Date'] });
+    try {
+      let release!: () => void;
+      const gate = new Promise<void>((resolve) => (release = resolve));
+      let call = 0;
+      vi.stubGlobal('fetch', vi.fn(async () => {
+        const n = ++call;
+        if (n === 2) {
+          await gate;
+          return new Response('limit', { status: 429 });
+        }
+        return new Response(JSON.stringify({ ...body, id: n }), { status: 200 });
+      }));
+      const { getMoveDetailByName } = await fresh();
+      await getMoveDetailByName('surf');
+      vi.setSystemTime(Date.now() + 25 * 60 * 60 * 1000);
+      const slow = getMoveDetailByName('surf');
+      await expect(getMoveDetailByName('surf')).resolves.toMatchObject({ id: 3 });
+      release();
+      await expect(slow).resolves.toMatchObject({ id: 3 });
+      await expect(getMoveDetailByName('surf')).resolves.toMatchObject({ id: 3 });
+    } finally {
+      vi.useRealTimers();
+    }
   });
 });
 
