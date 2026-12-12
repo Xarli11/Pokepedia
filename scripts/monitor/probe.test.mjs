@@ -5,7 +5,7 @@ import { spawn } from 'node:child_process';
 import { mkdtempSync, writeFileSync, readdirSync, readFileSync, utimesSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
-import { CHECKS, classify, localVerdict, globalVerdict, toResults, advance, rotate, history, summarize, withLock } from './probe.mjs';
+import { CHECKS, classify, localVerdict, globalVerdict, toResults, advance, record, rotate, history, summarize, withLock } from './probe.mjs';
 
 const tmp = () => mkdtempSync(path.join(tmpdir(), 'mon-'));
 const pikachu = CHECKS[0];
@@ -75,13 +75,43 @@ test('incidents: two failures open, a healthy check closes, neutral checks do no
   assert.equal(state.message, undefined);
   state = advance(state.open, e(5, 'partial:spain 1/5 (unreachable)'));
   assert.match(state.message, /partial:spain/);
+  assert.equal(state.event, 'opened');
   for (const neutral of ['no-quota', 'no-probes', 'incomplete:spain 1/5 without probe', 'line-down']) {
     state = advance(state.open, e(10, neutral));
     assert.equal(state.open.count, 2, neutral);
   }
   state = advance(state.open, e(30, 'challenged:abroad 1/2'));
   assert.match(state.message, /recovered after 30 min/);
+  assert.equal(state.event, 'recovered');
   assert.equal(advance(advance(undefined, e(0, 'challenged:spain 1/5')).open, e(5, 'challenged:spain 1/5')).open.count, 2);
+});
+
+const cli = (env, ...args) => new Promise((resolve) => {
+  const child = spawn(process.execPath, [new URL('./probe.mjs', import.meta.url).pathname, ...args], { env: { ...process.env, ...env } });
+  let out = '';
+  child.stdout.on('data', (d) => (out += d));
+  child.stderr.on('data', (d) => (out += d));
+  child.on('exit', (code) => resolve({ code, out }));
+});
+
+test('the monitor failing is never mistaken for an availability result', async () => {
+  const dir = tmp();
+  const bad = await cli({ MONITOR_DIR: dir }, 'nonsense');
+  assert.equal(bad.code, 3);
+  assert.match(bad.out, /monitor error: .*unknown mode/);
+  // A directory that cannot be created is an unexpected error too.
+  writeFileSync(path.join(dir, 'file'), '');
+  assert.equal((await cli({ MONITOR_DIR: path.join(dir, 'file') }, 'report')).code, 3);
+});
+
+test('two runs that measure nothing are reported once, apart from incidents', async () => {
+  const dir = tmp();
+  const run = () => record({ source: 'global', host: 'h', verdict: 'no-data', errors: ['ipv4: HTTP 401'], results: [] }, dir);
+  assert.equal((await run()).wentBlind, false);
+  const second = await run();
+  assert.equal(second.wentBlind, true);
+  assert.equal(second.event, undefined);
+  assert.equal((await run()).wentBlind, false);
 });
 
 test('rotation compresses past months, deletes the oldest, keeps late writes', () => {

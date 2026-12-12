@@ -12,11 +12,28 @@ those networks.
 
 ## Scheduled runs (GitHub Actions, free)
 
-`.github/workflows/monitor.yml` runs `global` every 30 minutes and keeps the
-history in the Actions cache. The run **fails when an incident opens**, which
-GitHub notifies by e-mail. Schedules only run from the default branch, and GitHub
-may delay them by several minutes. History is evicted if it is not read for 7 days
-and the repository's cache is limited: download a report now and then.
+`.github/workflows/monitor.yml` runs `global` every 15 minutes (GitHub may delay
+or skip scheduled runs, and disables schedules after 60 days without repository
+activity).
+
+A run fails, and GitHub sends an e-mail, only for:
+
+| Error title | Meaning |
+|---|---|
+| Availability incident | The site failed two checks in a row |
+| Monitor failure | The script crashed, or two runs in a row could not measure anything |
+
+Downloadable from each run (Actions → the run → Artifacts):
+`monitor-latest-<host>` (report and history, 5 days) and, once a day,
+`monitor-daily-<host>` (kept 90 days). If the cache is lost, the history is
+recovered from the latest artifact.
+
+Hosts: repository variable `MONITOR_HOSTS`, a JSON array (default
+`["pokepedia.app","pokepedia-ean.pages.dev"]`). Each host uses 14 Globalping
+tests per run; up to four fit in the anonymous quota.
+
+Test the notifications: run the workflow by hand with `simulate` set to
+`incident` or `monitor-error`. Nothing is added to the history.
 
 ## Behaviour
 
@@ -35,6 +52,8 @@ and the repository's cache is limited: download a report now and then.
   before each run (14 tests per host); IPv6 is skipped, and then the whole run,
   when it is not enough. `GLOBALPING_TOKEN` (free account) gives an own quota.
 - hayahora.futbol asks for reasonable use: keep the interval at 15 minutes or more.
+- Exit code: 0 available, 10 check ran and found something else, other: the
+  monitor failed.
 
 Tests: `node --test scripts/monitor/probe.test.mjs`
 

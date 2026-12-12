@@ -10,6 +10,10 @@
 // redirects, error pages served with 200 and missing probes each have their own
 // category.
 //
+// Exit code: 0 available, 10 the check ran and found something else, anything
+// else the monitor itself failed. Under GitHub Actions the step outputs say
+// whether an incident opened or closed, or the monitor went blind.
+//
 // MONITOR_HOST watches another hostname (give it its own MONITOR_DIR).
 // Env: MONITOR_DIR (default ~/.pokepedia-monitor), ALERT_URL (optional: receives
 // a plain-text POST when an incident opens or closes; kept and retried until
@@ -48,6 +52,8 @@ const DIR = process.env.MONITOR_DIR ?? path.join(homedir(), '.pokepedia-monitor'
 const KEEP_MONTHS = Number(process.env.MONITOR_KEEP_MONTHS ?? 6);
 // Says nothing about the site: never opens or closes an incident.
 const isNeutral = (v) => /^(no-data|no-probes|no-quota|line-down|incomplete)/.test(v);
+// Nothing could be measured at all: two in a row is a monitor failure.
+const isBlind = (v) => /^(no-data|no-probes|no-quota)/.test(v);
 // A challenge only to probes abroad (datacenters) is not an outage for visitors,
 // but it is not counted as full availability either.
 const isHealthy = (v) => v === 'ok' || v.startsWith('challenged:abroad');
@@ -287,10 +293,11 @@ export function advance(open, entry) {
   if (isHealthy(entry.verdict)) {
     if (!open || open.count < 2) return { open: undefined };
     const minutes = Math.round((Date.parse(entry.at) - Date.parse(open.since)) / 60000);
-    return { open: undefined, message: `${entry.host} [${entry.source}] recovered after ${minutes} min` };
+    return { open: undefined, event: 'recovered', message: `${entry.host} [${entry.source}] recovered after ${minutes} min` };
   }
   const next = open ? { ...open, count: open.count + 1 } : { since: entry.at, count: 1, verdict: entry.verdict };
-  return { open: next, message: next.count === 2 ? `${entry.host} [${entry.source}] ${entry.verdict} since ${next.since}` : undefined };
+  if (next.count !== 2) return { open: next };
+  return { open: next, event: 'opened', message: `${entry.host} [${entry.source}] ${entry.verdict} since ${next.since}` };
 }
 
 /** Exclusive access to a monitor directory: timers or runners may overlap. */
@@ -379,16 +386,24 @@ export async function record(check, dir = DIR) {
   const month = entry.at.slice(0, 7);
   const file = path.join(dir, `state-${entry.source}.json`);
   const read = () => {
-    try { return JSON.parse(readFileSync(file, 'utf8')); } catch { return {}; } // first run
+    try {
+      return JSON.parse(readFileSync(file, 'utf8'));
+    } catch (e) {
+      if (e.code !== 'ENOENT') console.error(`monitor warning: state unreadable, starting over (${e.message})`);
+      return {};
+    }
   };
-  const { message, queue } = await withLock(dir, () => {
+  const { message, event, wentBlind, queue } = await withLock(dir, () => {
     rotate(dir, month);
     appendFileSync(path.join(dir, `checks-${month}.jsonl`), JSON.stringify(entry) + '\n');
     const state = read();
-    const { open, message } = advance(state.open, entry);
-    const queue = [...(state.queue ?? []), ...(message ? [message] : [])].slice(-50);
-    replaceFile(file, JSON.stringify({ open, queue }));
-    return { message, queue };
+    const { open, message, event } = advance(state.open, entry);
+    const blind = isBlind(entry.verdict) ? (state.blind ?? 0) + 1 : 0;
+    const wentBlind = blind === 2;
+    const blindness = wentBlind ? [`${entry.host} [${entry.source}] monitor cannot measure: ${entry.verdict} ${entry.errors?.join('; ') ?? ''}`] : [];
+    const queue = [...(state.queue ?? []), ...(message ? [message] : []), ...blindness].slice(-50);
+    replaceFile(file, JSON.stringify({ open, blind, queue }));
+    return { message, event, wentBlind, queue };
   });
   // Network outside the lock; then drop only what was actually sent.
   const sent = await deliver(queue);
@@ -398,7 +413,7 @@ export async function record(check, dir = DIR) {
       replaceFile(file, JSON.stringify({ ...state, queue: (state.queue ?? []).filter((m) => !sent.includes(m)) }));
     });
   }
-  return { entry, message };
+  return { entry, message, event, wentBlind };
 }
 
 export function summarize(entries) {
@@ -458,14 +473,24 @@ export function summarize(entries) {
 async function main(mode = 'local') {
   if (mode === 'report') return console.log(summarize(history(DIR)).join('\n'));
   if (!['local', 'global'].includes(mode)) throw new Error(`unknown mode: ${mode}`);
-  const { entry, message } = await record(mode === 'global' ? await globalCheck() : await localCheck());
-  console.log(entry.verdict, entry.path ?? '', entry.listedIps?.length ? `listed=${entry.listedIps.join(',')}` : '', entry.errors?.join('; ') ?? '');
+  const { entry, message, event, wentBlind } = await record(mode === 'global' ? await globalCheck() : await localCheck());
+  console.log(entry.verdict, entry.path ?? '', entry.listedIps?.length ? `listed=${entry.listedIps.join(',')}` : '');
+  for (const error of entry.errors ?? []) console.log(`monitor warning: ${error}`);
+  if (entry.listedIps === null && entry.results.length) console.log('monitor warning: blocklist unavailable');
   for (const r of entry.results) {
     console.log(' ', `${r.country ?? ''} ${NAMES[r.asn] ?? r.network ?? ''}`.slice(0, 24).padEnd(24), `v${r.family}`, String(r.address ?? '-').padEnd(26),
       r.category, r.status ?? '', r.error ?? '', r.timings ? `ttfb=${r.timings.firstByte}` : r.ttfb != null ? `ttfb=${r.ttfb}` : '');
   }
   if (message) console.log('ALERT:', message);
-  process.exitCode = entry.verdict === 'ok' ? 0 : 1;
+  if (process.env.GITHUB_OUTPUT) {
+    appendFileSync(process.env.GITHUB_OUTPUT, `verdict=${entry.verdict}\nincident=${event ?? ''}\nblind=${wentBlind ? 'opened' : ''}\n`);
+  }
+  process.exitCode = entry.verdict === 'ok' ? 0 : 10;
 }
 
-if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) await main(process.argv[2]);
+if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
+  await main(process.argv[2]).catch((e) => {
+    console.error('monitor error:', e);
+    process.exitCode = 3;
+  });
+}
