@@ -1,0 +1,198 @@
+name: Availability monitor
+
+on:
+  schedule:
+    - cron: '7,22,37,52 * * * *'
+  workflow_dispatch:
+    inputs:
+      simulate:
+        description: Test a notification instead of checking the site
+        type: choice
+        options: [none, incident, monitor-error]
+        default: none
+  pull_request:
+    paths: ['scripts/monitor/**', '.github/workflows/monitor.yml']
+
+permissions:
+  contents: read
+  actions: read
+
+# The history lives in the cache: never let two live runs write it at once.
+concurrency:
+  group: availability-monitor-${{ github.event_name == 'pull_request' && github.ref || 'live' }}
+  cancel-in-progress: false
+
+jobs:
+  test:
+    name: monitor tests
+    if: github.event_name != 'schedule'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - run: node --test scripts/monitor/probe.test.mjs
+
+  probe:
+    name: ${{ matrix.host }}
+    if: github.event_name == 'schedule' || (github.event_name == 'workflow_dispatch' && inputs.simulate == 'none')
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    strategy:
+      fail-fast: false
+      max-parallel: 1
+      matrix:
+        host: ${{ fromJSON(vars.MONITOR_HOSTS || '["pokepedia.app","pokepedia-ean.pages.dev"]') }}
+    env:
+      MONITOR_HOST: ${{ matrix.host }}
+      MONITOR_DIR: ${{ github.workspace }}/monitor-data
+      GH_TOKEN: ${{ github.token }}
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+
+      - name: Restore history
+        id: cache
+        uses: actions/cache/restore@v4
+        with:
+          path: monitor-data
+          key: monitor-${{ matrix.host }}-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: monitor-${{ matrix.host }}-
+
+      - name: Recover history from the latest artifact
+        if: steps.cache.outputs.cache-matched-key == ''
+        run: |
+          name="monitor-latest-$MONITOR_HOST"
+          run_id=$(gh api "repos/$GITHUB_REPOSITORY/actions/artifacts?name=$name&per_page=10" \
+            --jq '[.artifacts[] | select(.expired | not)][0].workflow_run.id // empty')
+          if [ -n "$run_id" ]; then
+            gh run download "$run_id" -R "$GITHUB_REPOSITORY" -n "$name" -D monitor-data
+            echo "::notice title=Monitor::history recovered from run $run_id"
+          else
+            echo "::notice title=Monitor::no previous history"
+          fi
+
+      - name: Check through Globalping
+        id: check
+        env:
+          GLOBALPING_TOKEN: ${{ secrets.GLOBALPING_TOKEN }}
+        run: |
+          code=0
+          node scripts/monitor/probe.mjs global > check.txt 2>&1 || code=$?
+          cat check.txt
+          sed -n 's/^monitor warning: /::warning title=Monitor::/p' check.txt
+          # 0 and 10 mean the check ran; anything else is the monitor failing.
+          if [ "$code" -ne 0 ] && [ "$code" -ne 10 ]; then
+            echo "::error title=Monitor failure::$MONITOR_HOST: probe exited with code $code"
+            exit 1
+          fi
+
+      - name: Report
+        run: |
+          node scripts/monitor/probe.mjs report > report.txt
+          cp report.txt monitor-data/report.txt
+          { echo "### $MONITOR_HOST"; echo '```'; cat check.txt; echo; cat report.txt; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Save history
+        if: always() && hashFiles('monitor-data/**') != ''
+        uses: actions/cache/save@v4
+        with:
+          path: monitor-data
+          key: monitor-${{ matrix.host }}-${{ github.run_id }}-${{ github.run_attempt }}
+
+      - name: Upload report and history
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: monitor-latest-${{ matrix.host }}
+          path: monitor-data
+          retention-days: 5
+          overwrite: true
+          if-no-files-found: error
+
+      - name: Is a daily copy due?
+        id: daily
+        run: |
+          recent=$(gh api "repos/$GITHUB_REPOSITORY/actions/artifacts?name=monitor-daily-$MONITOR_HOST&per_page=10" \
+            --jq '[.artifacts[] | select(.created_at > (now - 82800 | todate))] | length')
+          echo "due=$([ "$recent" -eq 0 ] && echo true || echo false)" >> "$GITHUB_OUTPUT"
+
+      - name: Upload daily copy
+        if: steps.daily.outputs.due == 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: monitor-daily-${{ matrix.host }}
+          path: monitor-data
+          retention-days: 90
+          overwrite: true
+          if-no-files-found: error
+
+      - name: Recovery
+        if: steps.check.outputs.incident == 'recovered'
+        run: echo "::notice title=Availability recovered::$MONITOR_HOST"
+
+      - name: Availability incident
+        if: steps.check.outputs.incident == 'opened'
+        env:
+          VERDICT: ${{ steps.check.outputs.verdict }}
+        run: |
+          echo "::error title=Availability incident::$MONITOR_HOST: $VERDICT"
+          exit 1
+
+      - name: Monitor cannot measure
+        if: steps.check.outputs.blind == 'opened'
+        env:
+          VERDICT: ${{ steps.check.outputs.verdict }}
+        run: |
+          echo "::error title=Monitor failure::$MONITOR_HOST: two runs without data ($VERDICT)"
+          exit 1
+
+  # End-to-end test of both failure paths, with its own throwaway history.
+  notification-test:
+    name: notification test (${{ inputs.simulate }})
+    if: github.event_name == 'workflow_dispatch' && inputs.simulate != 'none'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    env:
+      MONITOR_HOST: ${{ inputs.simulate == 'incident' && 'no-such-host.pokepedia.app' || 'pokepedia.app' }}
+      MONITOR_DIR: ${{ github.workspace }}/simulation
+      GLOBALPING_TOKEN: ${{ inputs.simulate == 'monitor-error' && 'invalid-on-purpose' || '' }}
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - name: Two failing runs
+        id: check
+        run: |
+          for run in 1 2; do
+            code=0
+            node scripts/monitor/probe.mjs global > check.txt 2>&1 || code=$?
+            cat check.txt
+            test "$code" -eq 10
+          done
+      - name: Availability incident (simulated)
+        if: steps.check.outputs.incident == 'opened'
+        run: |
+          echo "::error title=Availability incident (TEST)::simulated outage, the site is not affected"
+          exit 1
+      - name: Monitor cannot measure (simulated)
+        if: steps.check.outputs.blind == 'opened'
+        run: |
+          echo "::error title=Monitor failure (TEST)::simulated: the monitor cannot measure"
+          exit 1
+      - name: The simulation must have failed above
+        run: |
+          echo "::error title=Monitor failure::the simulation raised nothing"
+          exit 1
