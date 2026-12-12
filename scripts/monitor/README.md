@@ -1,16 +1,44 @@
 # Availability monitor
 
-`probe.mjs` needs only Node 18+ and no dependencies. Run it on a machine that
-reaches the internet through a **Spanish residential ISP**: datacenter monitors
-do not see the ISP blocks (see `docs/audits/production-availability-diagnostic.md`).
+`probe.mjs` needs only Node 18+ and no dependencies. Datacenter monitors do not
+see the Spanish ISP blocks, so the checks go through Globalping probes hosted on
+those networks.
 
-| Mode | What it checks | Timer |
-|---|---|---|
-| (none) | From this line: every A/AAAA address (LAN and public resolver), TCP, TLS, HTTP, TTFB; control sites; hayahora.futbol blocklist | 5 min |
-| `global` | Globalping: Movistar, Orange, Vodafone, DIGI, MásMóvil, US, DE; IPv4 and IPv6; DNS, TCP, TLS, TTFB | 15 min |
-| `report` | Incidents, duration, blocklist agreement, availability per operator | on demand |
+| Mode | What it checks |
+|---|---|
+| `global` | Globalping: Movistar, Orange, Vodafone, DIGI, MásMóvil, US, DE; IPv4 and IPv6; content, DNS, TCP, TLS, TTFB |
+| (none) | From this machine's line: every A/AAAA address, control sites, hayahora.futbol blocklist |
+| `report` | Incidents, duration, blocklist agreement, availability per operator |
 
-## Raspberry Pi 5 (systemd)
+## Scheduled runs (GitHub Actions, free)
+
+`.github/workflows/monitor.yml` runs `global` every 30 minutes and keeps the
+history in the Actions cache. The run **fails when an incident opens**, which
+GitHub notifies by e-mail. Schedules only run from the default branch, and GitHub
+may delay them by several minutes. History is evicted if it is not read for 7 days
+and the repository's cache is limited: download a report now and then.
+
+## Behaviour
+
+- **Categories** per response: `ok` (GET returned the expected content), `challenge`,
+  `redirect`, `http-error`, `bad-content` (error page or wrong page with 200),
+  `noindex` (production only), `unreachable`, `no-probe`. Only `ok` counts as
+  available. `HEAD` is not used to judge a page.
+- One path per run, in turn: two Pokémon pages, home, a move, sitemap, robots.txt.
+- An incident opens after two bad checks in a row and closes on the first healthy
+  one. Missing probes or quota neither open nor close it. A challenge seen only
+  abroad is reported as `challenged:abroad`, not as an outage.
+- Alerts that cannot be delivered are retried on the next run.
+- History: one `checks-YYYY-MM.jsonl` per month; past months are gzipped and six
+  are kept (`MONITOR_KEEP_MONTHS`). Writes and rotation are locked per directory.
+- Globalping allows 250 tests per hour per IP without an account. The quota is read
+  before each run (14 tests per host); IPv6 is skipped, and then the whole run,
+  when it is not enough. `GLOBALPING_TOKEN` (free account) gives an own quota.
+- hayahora.futbol asks for reasonable use: keep the interval at 15 minutes or more.
+
+Tests: `node --test scripts/monitor/probe.test.mjs`
+
+## Optional, not in use: a Raspberry Pi on a residential line
 
 ```sh
 sudo apt install nodejs
@@ -23,19 +51,3 @@ sudo MONITOR_DIR=/var/lib/private/pokepedia-monitor/pokepedia.app \
 ```
 
 Add `test.pokepedia.app` to the `install.sh` arguments once it exists.
-
-- History: one `checks-YYYY-MM.jsonl` per month; past months are gzipped and six
-  are kept (`MONITOR_KEEP_MONTHS`). Text output goes to the journal.
-- An incident opens after two failed checks in a row and closes on the first good
-  one, each with an alert. An alert that cannot be delivered is retried on the
-  next run.
-- `line-down` (control sites fail too) never opens an incident.
-- A Cloudflare challenge (403 with `cf-mitigated`) counts as reachable: datacenter
-  probes get them. It is still printed and logged.
-- Globalping allows 250 tests per hour without an account; each `global` run uses
-  up to 14 per host, so four hosts is the most at this interval. Hosting a
-  Globalping probe on the same Pi (Docker) earns extra credits.
-- A home line only shows its own ISP; the `global` mode covers the others.
-- hayahora.futbol asks for reasonable use: keep the 5-minute interval or longer.
-
-Tests: `node --test scripts/monitor/probe.test.mjs`
