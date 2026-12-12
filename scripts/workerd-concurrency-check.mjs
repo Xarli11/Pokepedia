@@ -71,7 +71,8 @@ function fixture(url) {
 
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 let delayMs = 0;
-let failing = 0; // HTTP status every upstream answers with, 0 = healthy
+let failing = 0; // HTTP status upstreams answer with, 0 = healthy
+let failingHost = null; // limit the failure to one provider, null = all
 let upstreamCalls = 0;
 
 async function outboundService(request) {
@@ -80,7 +81,7 @@ async function outboundService(request) {
   if (url.pathname.startsWith('/fonts/og/')) return new Response(readFileSync(path.join(project, 'public', url.pathname)));
   upstreamCalls++;
   if (delayMs) await sleep(delayMs);
-  if (failing) return new Response('down', { status: failing });
+  if (failing && (!failingHost || url.hostname === failingHost)) return new Response('down', { status: failing });
   const body = fixture(request.url);
   return body ? Response.json(body) : new Response('nf', { status: 404 });
 }
@@ -169,8 +170,10 @@ await withIsolate(async (base) => {
 await withIsolate(async (base) => {
   delayMs = 0;
   failing = 429;
+  failingHost = 'pokeapi.co';
   await Promise.all([get(base, '/es/pokemon/pikachu/'), get(base, '/es/pokemon/pikachu/')]);
   failing = 0;
+  failingHost = null;
   await sleep(1500);
   const next = await get(base, '/es/pokemon/pikachu/');
   check(next.status === 200, `after 2 concurrent 429s -> ${show(next)}`);
