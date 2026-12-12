@@ -1,5 +1,27 @@
 # TODO - Pokepedia
 
+## Disponibilidad y rendimiento
+
+Prioritario:
+
+- [ ] Coordinar las descargas simultáneas con caché vacía (*cache
+  stampede*). Vigilar 429, 503, latencia p95 y memoria; no compartir nunca
+  promesas pendientes entre peticiones.
+- [ ] Comparar alternativas de publicación en un subdominio experimental y
+  decidir infraestructura.
+- [ ] Confirmar en Search Console y Bing Webmaster Tools que las reglas de
+  seguridad de la zona no afectan al rastreo.
+
+Después:
+
+- [ ] Reducir las subpeticiones por página en las fichas de habilidad.
+- [ ] Caché negativa de Showdown y plazo máximo por página.
+- [ ] Indicador de carga y tiempo de espera en la navegación cliente.
+- [ ] `/_astro/*` inmutable, `favicon` y barra final en `/api/suggestions/`.
+- [ ] Monitor: actualizar las versiones de las Actions (aviso de Node 20).
+
+---
+
 ## En Progreso
 
 - **F6 Experimento 1 — piloto de debilidades y resistencias** (PR hacia
