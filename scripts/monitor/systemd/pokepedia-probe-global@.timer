@@ -1,0 +1,10 @@
+[Unit]
+Description=Every 15 minutes: check %i through Globalping
+
+[Timer]
+OnBootSec=3min
+OnCalendar=*:2/15
+RandomizedDelaySec=60
+
+[Install]
+WantedBy=timers.target
