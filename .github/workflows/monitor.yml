@@ -1,0 +1,58 @@
+name: Availability monitor
+
+on:
+  schedule:
+    - cron: '7,37 * * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+# The history lives in the cache: never let two runs write it at once.
+concurrency:
+  group: availability-monitor
+  cancel-in-progress: false
+
+jobs:
+  probe:
+    name: ${{ matrix.host }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    strategy:
+      fail-fast: false
+      max-parallel: 1
+      matrix:
+        host: [pokepedia.app, pokepedia-ean.pages.dev]
+    env:
+      MONITOR_HOST: ${{ matrix.host }}
+      MONITOR_DIR: ${{ github.workspace }}/.monitor
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+
+      - uses: actions/cache/restore@v4
+        with:
+          path: .monitor
+          key: monitor-${{ matrix.host }}-${{ github.run_id }}
+          restore-keys: monitor-${{ matrix.host }}-
+
+      - name: Check through Globalping
+        env:
+          GLOBALPING_TOKEN: ${{ secrets.GLOBALPING_TOKEN }}
+        run: |
+          node scripts/monitor/probe.mjs global | tee check.txt || true
+          { echo '```'; cat check.txt; echo; node scripts/monitor/probe.mjs report; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
+          test -s check.txt
+
+      - uses: actions/cache/save@v4
+        if: always()
+        with:
+          path: .monitor
+          key: monitor-${{ matrix.host }}-${{ github.run_id }}
+
+      - name: Fail when an incident opens
+        run: |
+          if grep -E '^ALERT: .* since ' check.txt; then exit 1; fi

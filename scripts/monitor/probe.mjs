@@ -1,28 +1,44 @@
 #!/usr/bin/env node
-// Availability probe for pokepedia.app, meant for a machine on a Spanish
-// residential line (e.g. a Raspberry Pi). No dependencies; Node 20+.
+// Availability probe for pokepedia.app. No dependencies; Node 18+.
 //
-//   node probe.mjs            one check from this line (run every 5 min)
-//   node probe.mjs global     one check through Globalping: Spanish ISPs + abroad (every 15 min)
-//   node probe.mjs report     incidents, durations and frequency from the log
+//   node probe.mjs global     one check through Globalping: Spanish ISPs + abroad
+//   node probe.mjs            one check from this machine's line
+//   node probe.mjs report     incidents, durations and availability from the log
 //
-// MONITOR_HOST watches another hostname (e.g. a test subdomain; give it its own
-// MONITOR_DIR).
+// Connectivity and availability are different things: an answer only counts as
+// available when a GET returns the expected content. Cloudflare challenges,
+// redirects, error pages served with 200 and missing probes each have their own
+// category.
 //
+// MONITOR_HOST watches another hostname (give it its own MONITOR_DIR).
 // Env: MONITOR_DIR (default ~/.pokepedia-monitor), ALERT_URL (optional: receives
-// a plain-text POST when an incident opens or closes, e.g. an ntfy topic; kept
-// and retried until delivered), MONITOR_KEEP_MONTHS (history kept, default 6),
-// GLOBALPING_TOKEN (optional, raises the rate limit).
+// a plain-text POST when an incident opens or closes; kept and retried until
+// delivered), MONITOR_KEEP_MONTHS (history kept, default 6), GLOBALPING_TOKEN
+// (optional, raises the rate limit).
 import { promises as dns } from 'node:dns';
 import https from 'node:https';
-import { appendFileSync, mkdirSync, readFileSync, readdirSync, writeFileSync, existsSync, unlinkSync } from 'node:fs';
+import { appendFileSync, mkdirSync, readFileSync, readdirSync, writeFileSync, existsSync, unlinkSync, renameSync, statSync } from 'node:fs';
 import { gzipSync, gunzipSync } from 'node:zlib';
 import { pathToFileURL } from 'node:url';
 import { homedir } from 'node:os';
 import path from 'node:path';
 
 const HOST = process.env.MONITOR_HOST ?? 'pokepedia.app';
-const PAGE = '/es/pokemon/pikachu/';
+// The canonical host is pokepedia.app whichever hostname is being watched.
+const SITE = 'https://pokepedia.app';
+const page = (p) => ({ path: p, expect: new RegExp(`<link rel="canonical" href="${SITE}${p}"`) });
+// One per run, in turn, so every kind of content gets a real GET.
+export const CHECKS = [
+  page('/es/pokemon/pikachu/'),
+  page('/es/'),
+  page('/es/movimientos/surf/'),
+  { path: '/sitemap.xml', expect: /<(urlset|sitemapindex)[\s>]/ },
+  page('/en/pokemon/eevee/'),
+  { path: '/robots.txt', expect: new RegExp(`Sitemap: ${SITE}/sitemap.xml`) },
+];
+export const checkFor = (time) => CHECKS[Math.floor(time / (15 * 60_000)) % CHECKS.length];
+const ERROR_TITLE = /<title>\s*(4\d\d|5\d\d|error\b|just a moment|attention required)/i;
+const BODY_LIMIT = 64 * 1024;
 const TIMEOUT_MS = 10_000;
 // Sites that have nothing to do with ours: if they fail too, the line is down.
 const CONTROLS = ['www.google.com', 'www.rediris.es'];
@@ -30,7 +46,23 @@ const ES_ASNS = { Movistar: 3352, Orange: 12479, Vodafone: 12430, DIGI: 57269, M
 const NAMES = Object.fromEntries(Object.entries(ES_ASNS).map(([name, asn]) => [asn, name]));
 const DIR = process.env.MONITOR_DIR ?? path.join(homedir(), '.pokepedia-monitor');
 const KEEP_MONTHS = Number(process.env.MONITOR_KEEP_MONTHS ?? 6);
-const NEUTRAL = ['no-data', 'line-down']; // says nothing about the site
+// Says nothing about the site: never opens or closes an incident.
+const isNeutral = (v) => /^(no-data|no-probes|no-quota|line-down|incomplete)/.test(v);
+// A challenge only to probes abroad (datacenters) is not an outage for visitors,
+// but it is not counted as full availability either.
+const isHealthy = (v) => v === 'ok' || v.startsWith('challenged:abroad');
+
+/** What one response means. `finished` is false when no HTTP answer arrived. */
+export function classify({ finished, status, mitigated, body = '', robotsTag }, check, host = HOST) {
+  if (!finished || status === undefined) return 'unreachable';
+  if (mitigated === 'challenge') return 'challenge';
+  if (status >= 300 && status < 400) return 'redirect';
+  if (status !== 200) return 'http-error';
+  if (ERROR_TITLE.test(body) || !check.expect.test(body)) return 'bad-content';
+  // Production marked noindex would be an SEO incident, however fine it looks.
+  if (host === 'pokepedia.app' && /noindex/i.test(robotsTag ?? '')) return 'noindex';
+  return 'ok';
+}
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 const getJson = async (url, init) => {
@@ -40,7 +72,7 @@ const getJson = async (url, init) => {
 };
 
 /** One HTTPS request pinned to one address, with the time each phase finished. */
-function request(host, address, family, pagePath = '/') {
+function request(host, address, family, pagePath = '/', method = 'GET') {
   return new Promise((resolve) => {
     const t0 = performance.now();
     const at = {};
@@ -49,16 +81,27 @@ function request(host, address, family, pagePath = '/') {
     const phase = () => (at.tls !== undefined ? 'http' : at.tcp !== undefined ? 'tls' : 'tcp');
     const req = https.request(
       {
-        host, path: pagePath, method: 'HEAD', agent: false, family,
+        host, path: pagePath, method, agent: false, family,
+        headers: { 'user-agent': 'pokepedia-monitor' },
         // Answered on the next tick: a synchronous answer makes Node throw when
         // the connect fails at once (e.g. no IPv6 route).
         lookup: (_h, opts, cb) => process.nextTick(() => (opts.all ? cb(null, [{ address, family }]) : cb(null, address, family))),
       },
-      (res) => { mark('ttfb'); res.resume(); done({ ok: res.statusCode < 400 || res.headers['cf-mitigated'] === 'challenge', status: res.statusCode, mitigated: res.headers['cf-mitigated'] }); req.destroy(); }
+      (res) => {
+        mark('ttfb');
+        let body = '';
+        const answer = () => {
+          done({ finished: true, status: res.statusCode, mitigated: res.headers['cf-mitigated'], robotsTag: res.headers['x-robots-tag'], body });
+          req.destroy();
+        };
+        res.setEncoding('utf8');
+        res.on('data', (d) => { body += d; if (body.length >= BODY_LIMIT) answer(); });
+        res.on('end', answer);
+      }
     );
     req.on('socket', (s) => { s.once('connect', () => mark('tcp')); s.once('secureConnect', () => mark('tls')); });
     const timer = setTimeout(() => req.destroy(new Error('timeout')), TIMEOUT_MS);
-    req.on('error', (e) => done({ ok: false, phase: phase(), error: e.code ?? e.message }));
+    req.on('error', (e) => done({ finished: false, phase: phase(), error: e.code ?? e.message }));
     req.on('close', () => clearTimeout(timer));
     req.end();
   });
@@ -92,85 +135,146 @@ async function blocklist() {
 
 async function hasIpv6() {
   const [ip] = await dns.resolve6('www.google.com').catch(() => []);
-  return !!ip && (await request('www.google.com', ip, 6)).ok;
+  return !!ip && (await request('www.google.com', ip, 6, '/', 'HEAD')).finished === true;
 }
 
 async function localCheck() {
   const [resolved, publicV4, listed, v6Works] = await Promise.all([resolveBoth(HOST), resolvePublic(HOST), blocklist(), hasIpv6()]);
   const v4 = [...new Set([...resolved.v4, ...publicV4])];
   const addresses = [...v4.map((a) => [a, 4]), ...(v6Works ? resolved.v6.map((a) => [a, 6]) : [])];
-  const results = await Promise.all(addresses.map(([a, f]) => request(HOST, a, f, PAGE)));
+  const check = checkFor(Date.now());
+  const results = (await Promise.all(addresses.map(([a, f]) => request(HOST, a, f, check.path)))).map(({ body, ...r }) => ({
+    ...r, category: classify({ ...r, body }, check),
+  }));
   const controls = await Promise.all(CONTROLS.map(async (h) => {
     const [a] = (await resolveBoth(h)).v4;
-    return a ? request(h, a, 4) : { ok: false };
+    return a ? request(h, a, 4, '/', 'HEAD') : { finished: false };
   }));
   const listedIps = listed ? addresses.map(([a]) => a).filter((a) => listed.has(a)) : null;
   const verdict = localVerdict(results, controls, listedIps);
-  return { source: 'local', host: HOST, verdict, dnsMs: resolved.ms, ipv6: v6Works, listedIps, results };
+  return { source: 'local', host: HOST, path: check.path, verdict, dnsMs: resolved.ms, ipv6: v6Works, listedIps, results };
 }
 
 export function localVerdict(results, controls, listedIps) {
-  if (!controls.some((c) => c.ok)) return 'line-down';
+  if (!controls.some((c) => c.finished)) return 'line-down';
   if (!results.length) return 'dns-failure';
-  const failed = results.filter((r) => !r.ok);
+  const failed = results.filter((r) => r.category !== 'ok');
   if (!failed.length) return 'ok';
+  if (failed.every((r) => r.category === 'challenge')) return `challenged:local ${failed.length}/${results.length}`;
   const scope = failed.length === results.length ? 'down' : 'partial';
-  if (failed.some((r) => r.phase === 'http' || r.status)) return `${scope}:http`;
+  const answered = failed.find((r) => r.category !== 'unreachable');
+  if (answered) return `${scope}:${answered.category}`;
+  if (failed.some((r) => r.phase === 'http')) return `${scope}:http-timeout`;
   return failed.some((r) => listedIps?.includes(r.address)) ? `${scope}:blocked` : `${scope}:unreachable`;
 }
 
-async function globalping(ipVersion) {
-  const headers = { 'content-type': 'application/json' };
-  if (process.env.GLOBALPING_TOKEN) headers.authorization = `Bearer ${process.env.GLOBALPING_TOKEN}`;
-  const { id } = await getJson('https://api.globalping.io/v1/measurements', {
-    method: 'POST', headers,
+const LOCATIONS = [...Object.values(ES_ASNS).map((asn) => ({ country: 'ES', asn })), { country: 'US' }, { country: 'DE' }];
+const API = 'https://api.globalping.io/v1';
+const apiHeaders = () => ({
+  'content-type': 'application/json',
+  ...(process.env.GLOBALPING_TOKEN && { authorization: `Bearer ${process.env.GLOBALPING_TOKEN}` }),
+});
+
+/** Tests still allowed this hour (plus credits, with a token); null if unknown. */
+export async function quota() {
+  try {
+    const j = await getJson(`${API}/limits`, { headers: apiHeaders() });
+    return j.rateLimit.measurements.create.remaining + (j.credits?.remaining ?? 0);
+  } catch {
+    return null;
+  }
+}
+
+/** One entry per requested location, including those no probe answered for. */
+export function toResults(measured, ipVersion, check, host = HOST) {
+  const left = [...measured];
+  return LOCATIONS.map((wanted) => {
+    const i = left.findIndex((m) => m.probe.country === wanted.country && (!wanted.asn || m.probe.asn === wanted.asn));
+    if (i < 0) return { family: ipVersion, ...wanted, category: 'no-probe' };
+    const [{ probe, result }] = left.splice(i, 1);
+    // A probe that is offline, or whose own resolver answers with a private
+    // address (local filtering), measured nothing about the site.
+    const useless = result.status === 'offline' || /Private IP ranges/i.test(result.rawOutput ?? '');
+    const category = useless ? 'no-probe' : classify({
+      finished: result.status === 'finished', status: result.statusCode, mitigated: result.headers?.['cf-mitigated'],
+      body: result.rawBody ?? '', robotsTag: result.headers?.['x-robots-tag'],
+    }, check, host);
+    return {
+      family: ipVersion, country: probe.country, asn: probe.asn, network: probe.network, category,
+      status: result.statusCode, address: result.resolvedAddress, timings: result.timings,
+    };
+  });
+}
+
+async function globalping(ipVersion, check) {
+  const res = await fetch(`${API}/measurements`, {
+    method: 'POST', headers: apiHeaders(), signal: AbortSignal.timeout(TIMEOUT_MS),
     body: JSON.stringify({
       type: 'http', target: HOST,
-      measurementOptions: { protocol: 'HTTPS', ipVersion, request: { method: 'HEAD', path: PAGE } },
-      locations: [...Object.values(ES_ASNS).map((asn) => ({ magic: `ES+AS${asn}` })), { country: 'US' }, { country: 'DE' }],
+      measurementOptions: { protocol: 'HTTPS', ipVersion, request: { method: 'GET', path: check.path } },
+      locations: LOCATIONS.map(({ country, asn }) => ({ magic: asn ? `${country}+AS${asn}` : country })),
     }),
   });
+  if (res.status === 422) return toResults([], ipVersion, check); // no probe matched any location
+  if (!res.ok) throw new Error(`HTTP ${res.status}`);
+  const { id } = await res.json();
   // A blocked address only fails after the probe's own timeout: wait for it.
   let measurement;
   for (let i = 0; i < 40; i++) {
     await sleep(2000);
-    measurement = await getJson(`https://api.globalping.io/v1/measurements/${id}`);
+    measurement = await getJson(`${API}/measurements/${id}`, { headers: apiHeaders() });
     if (measurement.status !== 'in-progress') break;
   }
-  return measurement.results.map(({ probe, result }) => ({
-    family: ipVersion, country: probe.country, asn: probe.asn, network: probe.network,
-    // A Cloudflare challenge (datacenter probes get them) is a reachable site.
-    ok: result.status === 'finished' && (result.statusCode < 400 || result.headers?.['cf-mitigated'] === 'challenge'),
-    state: result.status, status: result.statusCode, address: result.resolvedAddress, timings: result.timings,
-    measurement: id, mitigated: result.headers?.['cf-mitigated'],
-  }));
+  return toResults(measurement.results, ipVersion, check).map((r) => ({ ...r, measurement: id }));
 }
 
 async function globalCheck() {
+  const check = checkFor(Date.now());
+  const base = { source: 'global', host: HOST, path: check.path };
+  const remaining = await quota();
+  if (remaining !== null && remaining < LOCATIONS.length) {
+    return { ...base, verdict: 'no-quota', quota: remaining, errors: [`${remaining} tests left, ${LOCATIONS.length} needed`], listedIps: null, results: [] };
+  }
   const results = [];
   const errors = [];
+  // IPv4 first: it decides the verdict, so it gets the quota if there is little.
   for (const family of [4, 6]) {
+    if (family === 6 && remaining !== null && remaining < 2 * LOCATIONS.length) {
+      errors.push('ipv6 skipped: quota');
+      continue;
+    }
     try {
-      results.push(...(await globalping(family)));
+      results.push(...(await globalping(family, check)));
     } catch (e) {
       errors.push(`ipv${family}: ${e.message}`);
     }
   }
   const listed = await blocklist();
   const listedIps = listed ? [...new Set(results.map((r) => r.address).filter((a) => listed.has(a)))] : null;
-  return { source: 'global', host: HOST, verdict: globalVerdict(results), errors, listedIps, results };
+  return { ...base, verdict: globalVerdict(results), quota: remaining, errors, listedIps, results };
 }
 
 // Not every probe has IPv6, so only IPv4 decides the verdict.
 export function globalVerdict(results) {
   const v4 = results.filter((r) => r.family === 4);
   if (!v4.length) return 'no-data';
-  const spain = v4.filter((r) => r.country === 'ES');
-  const abroad = v4.filter((r) => r.country !== 'ES');
-  const down = (list) => list.filter((r) => !r.ok).length;
-  if (abroad.length && down(abroad) === abroad.length) return 'down:global';
-  if (down(spain)) return `partial:spain ${down(spain)}/${spain.length}`;
-  if (down(abroad)) return `partial:abroad ${down(abroad)}/${abroad.length}`;
+  const measured = v4.filter((r) => r.category !== 'no-probe');
+  if (!measured.length) return 'no-probes';
+  const isDown = (r) => !['ok', 'challenge', 'no-probe'].includes(r.category);
+  const groups = { spain: v4.filter((r) => r.country === 'ES'), abroad: v4.filter((r) => r.country !== 'ES') };
+  const count = (list, test) => `${list.filter(test).length}/${list.filter((r) => r.category !== 'no-probe').length}`;
+  const kinds = [...new Set(measured.filter(isDown).map((r) => r.category))].join('+');
+  if (measured.every(isDown)) return `down:global (${kinds})`;
+  for (const [name, list] of Object.entries(groups)) {
+    if (list.some(isDown)) return `partial:${name} ${count(list, isDown)} (${kinds})`;
+  }
+  const challenged = (r) => r.category === 'challenge';
+  if (groups.spain.some(challenged)) return `challenged:spain ${count(groups.spain, challenged)}`;
+  for (const [name, list] of Object.entries(groups)) {
+    const absent = list.filter((r) => r.category === 'no-probe').length;
+    if (absent) return `incomplete:${name} ${absent}/${list.length} without probe`;
+  }
+  if (groups.abroad.some(challenged)) return `challenged:abroad ${count(groups.abroad, challenged)}`;
   return 'ok';
 }
 
@@ -179,8 +283,8 @@ export function globalVerdict(results) {
  * closes it. Returns the new state and, when something changed, a message.
  */
 export function advance(open, entry) {
-  if (NEUTRAL.includes(entry.verdict)) return { open };
-  if (entry.verdict === 'ok') {
+  if (isNeutral(entry.verdict)) return { open };
+  if (isHealthy(entry.verdict)) {
     if (!open || open.count < 2) return { open: undefined };
     const minutes = Math.round((Date.parse(entry.at) - Date.parse(open.since)) / 60000);
     return { open: undefined, message: `${entry.host} [${entry.source}] recovered after ${minutes} min` };
@@ -189,12 +293,50 @@ export function advance(open, entry) {
   return { open: next, message: next.count === 2 ? `${entry.host} [${entry.source}] ${entry.verdict} since ${next.since}` : undefined };
 }
 
-/** One file per month; older months are compressed, the oldest deleted. */
+/** Exclusive access to a monitor directory: timers or runners may overlap. */
+export async function withLock(dir, fn, { waitMs = 30_000, staleMs = 60_000 } = {}) {
+  mkdirSync(dir, { recursive: true });
+  const lock = path.join(dir, '.lock');
+  const deadline = Date.now() + waitMs;
+  for (;;) {
+    try {
+      writeFileSync(lock, String(process.pid), { flag: 'wx' });
+      break;
+    } catch (e) {
+      if (e.code !== 'EEXIST') throw e;
+      // Left behind by a killed process. Renaming first: only one can take it.
+      try {
+        if (Date.now() - statSync(lock).mtimeMs > staleMs) {
+          renameSync(lock, `${lock}.${process.pid}`);
+          unlinkSync(`${lock}.${process.pid}`);
+          continue;
+        }
+      } catch { continue; }
+      if (Date.now() > deadline) throw new Error(`monitor directory busy: ${lock}`);
+      await sleep(20 + Math.random() * 30);
+    }
+  }
+  try {
+    return await fn();
+  } finally {
+    unlinkSync(lock);
+  }
+}
+
+const replaceFile = (file, data) => {
+  writeFileSync(`${file}.tmp`, data);
+  renameSync(`${file}.tmp`, file);
+};
+
+/** One file per month; older months are compressed, the oldest deleted. Call under withLock. */
 export function rotate(dir, month, keep = KEEP_MONTHS) {
   for (const name of readdirSync(dir)) {
     const m = name.match(/^checks-(\d{4}-\d{2})\.jsonl$/);
     if (m && m[1] < month) {
-      writeFileSync(path.join(dir, `${name}.gz`), gzipSync(readFileSync(path.join(dir, name))));
+      const gz = path.join(dir, `${name}.gz`);
+      // A late write to an archived month is appended as another gzip member.
+      const members = [...(existsSync(gz) ? [readFileSync(gz)] : []), gzipSync(readFileSync(path.join(dir, name)))];
+      replaceFile(gz, Buffer.concat(members));
       unlinkSync(path.join(dir, name));
     }
   }
@@ -215,47 +357,59 @@ export function history(dir) {
     });
 }
 
+/** Returns the messages that were delivered. */
 async function deliver(queue) {
-  if (!process.env.ALERT_URL) return [];
-  const left = [...queue];
-  while (left.length) {
+  const sent = [];
+  if (!process.env.ALERT_URL) return queue;
+  for (const message of queue) {
     try {
-      const res = await fetch(process.env.ALERT_URL, { method: 'POST', body: left[0], signal: AbortSignal.timeout(TIMEOUT_MS) });
+      const res = await fetch(process.env.ALERT_URL, { method: 'POST', body: message, signal: AbortSignal.timeout(TIMEOUT_MS) });
       if (!res.ok) throw new Error(`HTTP ${res.status}`);
-      left.shift();
+      sent.push(message);
     } catch (e) {
       console.error(`alert not delivered, will retry: ${e.message}`);
       break;
     }
   }
-  return left.slice(-50);
+  return sent;
 }
 
-async function record(check, dir = DIR) {
-  mkdirSync(dir, { recursive: true });
+export async function record(check, dir = DIR) {
   const entry = { at: new Date().toISOString(), ...check };
   const month = entry.at.slice(0, 7);
-  rotate(dir, month);
-  appendFileSync(path.join(dir, `checks-${month}.jsonl`), JSON.stringify(entry) + '\n');
-  // One state file per source: the local and global timers may overlap.
   const file = path.join(dir, `state-${entry.source}.json`);
-  let state = {};
-  try { state = JSON.parse(readFileSync(file, 'utf8')); } catch { /* first run */ }
-  const { open, message } = advance(state.open, entry);
-  const queue = [...(state.queue ?? []), ...(message ? [message] : [])];
-  writeFileSync(file, JSON.stringify({ open, queue }));
-  writeFileSync(file, JSON.stringify({ open, queue: await deliver(queue) }));
+  const read = () => {
+    try { return JSON.parse(readFileSync(file, 'utf8')); } catch { return {}; } // first run
+  };
+  const { message, queue } = await withLock(dir, () => {
+    rotate(dir, month);
+    appendFileSync(path.join(dir, `checks-${month}.jsonl`), JSON.stringify(entry) + '\n');
+    const state = read();
+    const { open, message } = advance(state.open, entry);
+    const queue = [...(state.queue ?? []), ...(message ? [message] : [])].slice(-50);
+    replaceFile(file, JSON.stringify({ open, queue }));
+    return { message, queue };
+  });
+  // Network outside the lock; then drop only what was actually sent.
+  const sent = await deliver(queue);
+  if (sent.length) {
+    await withLock(dir, () => {
+      const state = read();
+      replaceFile(file, JSON.stringify({ ...state, queue: (state.queue ?? []).filter((m) => !sent.includes(m)) }));
+    });
+  }
   return { entry, message };
 }
 
 export function summarize(entries) {
   const lines = [];
   for (const source of ['local', 'global']) {
-    const own = entries.filter((e) => e.source === source && !NEUTRAL.includes(e.verdict));
+    const all = entries.filter((e) => e.source === source);
+    const own = all.filter((e) => !isNeutral(e.verdict));
     const incidents = [];
     let current;
     for (const e of own) {
-      if (e.verdict === 'ok') {
+      if (isHealthy(e.verdict)) {
         if (current && current.checks >= 2) incidents.push({ ...current, until: e.at });
         current = undefined;
       } else {
@@ -266,29 +420,37 @@ export function summarize(entries) {
     }
     if (current && current.checks >= 2) incidents.push({ ...current, until: current.last, open: true });
     const total = incidents.reduce((a, i) => a + (Date.parse(i.until) - Date.parse(i.since)) / 60000, 0);
-    lines.push(`${source}: ${own.length} checks, ${own.filter((e) => e.verdict === 'ok').length} ok, ${incidents.length} incident(s), ${Math.round(total)} min`);
+    const ok = own.filter((e) => e.verdict === 'ok').length;
+    const challenged = own.filter((e) => e.verdict.startsWith('challenged')).length;
+    lines.push(`${source}: ${own.length} checks, ${ok} ok, ${challenged} challenged, ${own.length - ok - challenged} failed, ${all.length - own.length} without data, ${incidents.length} incident(s), ${Math.round(total)} min`);
     for (const i of incidents) lines.push(`  ${i.since} -> ${i.open ? `open (last seen ${i.until})` : i.until}  ${i.verdict}`);
     if (!own.length) continue;
     // Does the blocklist explain what was measured?
-    const listed = own.filter((e) => e.listedIps?.length);
-    lines.push(`  hayahora: of ${own.length - own.filter((e) => e.verdict === 'ok').length} failed checks, ${listed.filter((e) => e.verdict !== 'ok').length} had a listed address; ${listed.filter((e) => e.verdict === 'ok').length} passed despite one`);
+    const bad = own.filter((e) => !isHealthy(e.verdict));
+    lines.push(`  hayahora: of ${bad.length} bad checks, ${bad.filter((e) => e.listedIps?.length).length} had a listed address; ${own.filter((e) => e.verdict === 'ok' && e.listedIps?.length).length} passed despite one`);
   }
-  // Availability per operator / vantage point (Globalping, IPv4).
+  // Per operator / vantage point (Globalping, IPv4).
   const networks = new Map();
   for (const e of entries.filter((x) => x.source === 'global')) {
     for (const r of e.results.filter((x) => x.family === 4)) {
       const key = `${r.country} ${NAMES[r.asn] ?? (r.country === 'ES' ? r.network : 'abroad')}`;
-      const n = networks.get(key) ?? { ok: 0, total: 0, ttfb: [] };
-      n.total++;
-      if (r.ok) n.ok++;
-      if (r.ok && r.timings?.firstByte != null) n.ttfb.push(r.timings.firstByte);
+      const n = networks.get(key) ?? { connected: 0, available: 0, challenge: 0, measured: 0, absent: 0, ttfb: [] };
+      if (r.category === 'no-probe') n.absent++;
+      else {
+        n.measured++;
+        if (r.category !== 'unreachable') n.connected++;
+        if (r.category === 'ok') n.available++;
+        if (r.category === 'challenge') n.challenge++;
+        if (r.category === 'ok' && r.timings?.firstByte != null) n.ttfb.push(r.timings.firstByte);
+      }
       networks.set(key, n);
     }
   }
-  if (networks.size) lines.push('per operator (global checks, IPv4):');
+  if (networks.size) lines.push('per operator (global checks, IPv4): content available / connected / measured');
+  const pct = (a, b) => (b ? `${((100 * a) / b).toFixed(1)}%` : '-');
   for (const [key, n] of [...networks].sort()) {
     const median = n.ttfb.sort((a, b) => a - b)[Math.floor(n.ttfb.length / 2)];
-    lines.push(`  ${key.padEnd(14)} ${n.ok}/${n.total} = ${((100 * n.ok) / n.total).toFixed(1)}%${median != null ? `  ttfb median ${median} ms` : ''}`);
+    lines.push(`  ${key.padEnd(14)} ${pct(n.available, n.measured).padEnd(7)} ${n.available}/${n.connected}/${n.measured}, ${n.challenge} challenged, ${n.absent} without probe${median != null ? `, ttfb median ${median} ms` : ''}`);
   }
   return lines;
 }
@@ -297,10 +459,10 @@ async function main(mode = 'local') {
   if (mode === 'report') return console.log(summarize(history(DIR)).join('\n'));
   if (!['local', 'global'].includes(mode)) throw new Error(`unknown mode: ${mode}`);
   const { entry, message } = await record(mode === 'global' ? await globalCheck() : await localCheck());
-  console.log(entry.verdict, entry.listedIps?.length ? `listed=${entry.listedIps.join(',')}` : '', entry.errors?.join('; ') ?? '');
+  console.log(entry.verdict, entry.path ?? '', entry.listedIps?.length ? `listed=${entry.listedIps.join(',')}` : '', entry.errors?.join('; ') ?? '');
   for (const r of entry.results) {
-    console.log(' ', (r.network ?? '').slice(0, 24).padEnd(24), `v${r.family}`, String(r.address ?? '-').padEnd(26), r.ok ? `${r.status}${r.mitigated ? ` (${r.mitigated})` : ''}` : `FAIL ${r.phase ?? r.status ?? r.state} ${r.error ?? r.mitigated ?? ''}`,
-      r.timings ? `dns=${r.timings.dns} tcp=${r.timings.tcp} tls=${r.timings.tls} ttfb=${r.timings.firstByte}` : `tcp=${r.tcp ?? '-'} tls=${r.tls ?? '-'} ttfb=${r.ttfb ?? '-'}`);
+    console.log(' ', `${r.country ?? ''} ${NAMES[r.asn] ?? r.network ?? ''}`.slice(0, 24).padEnd(24), `v${r.family}`, String(r.address ?? '-').padEnd(26),
+      r.category, r.status ?? '', r.error ?? '', r.timings ? `ttfb=${r.timings.firstByte}` : r.ttfb != null ? `ttfb=${r.ttfb}` : '');
   }
   if (message) console.log('ALERT:', message);
   process.exitCode = entry.verdict === 'ok' ? 0 : 1;
