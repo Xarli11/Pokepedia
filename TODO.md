@@ -10,8 +10,8 @@ Prioritario:
 - [x] Dominio raíz en DNS only (2026-12-13): accesible desde las cinco
   operadoras monitorizadas durante un bloqueo activo, sin migrar de proveedor
   ni añadir coste; canonicals, hreflang, sitemap y redirecciones sin cambios.
-- [ ] Redirigir `www` desde la aplicación (PR #26) y pasar su registro a DNS
-  only.
+- [x] Redirigir `www` desde la aplicación (PR #26, desplegado).
+- [ ] Pasar el registro de `www` a DNS only y verificar.
 - [ ] Monitor fiable: disparador externo, estados separados y alerta si no se
   ejecuta (PR #27, sin desplegar).
 - [ ] Vigilar el dominio raíz durante dos fines de semana con jornada antes de
