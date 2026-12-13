@@ -40,12 +40,23 @@ ignored (7 extra tests, only in that case).
 | GitHub Actions | standard runners are free for public repositories | one run per 15 min |
 | Cloudflare Workers | 100,000 requests/day, 5 Cron Triggers per account, 10 ms CPU | 96 ticks/day, 1 trigger |
 | Globalping | 250 tests/hour per IP, 500 with a free account token | 112/hour, about 140 during a block |
-| healthchecks.io | 20 checks | 1 |
+| healthchecks.io | 20 checks | 2 |
 
 - The GitHub token can also cancel runs, delete logs and disable workflows of this
   repository, but cannot change code. Limit it to this repository and give it an
   expiry date. The Worker has no public URL and never logs the token.
 - Run history and reports are artifacts of a public repository: keep secrets out.
+
+### What a green run means
+
+Only that the workflow worked. The first line of each summary says what is known
+about the site: `AVAILABILITY CONFIRMED`, `INCIDENT OPEN`, `NOT CONFIRMED` or
+`NOT MEASURED`.
+
+Set the secret `SITE_STATUS_URL` to a second external check (period 15 min,
+grace 45 min) for a status that is up only with confirmed availability: it is
+pinged when confirmed, `<url>/fail` while an incident is open, and not at all
+otherwise. It notifies on changes only.
 
 ### Alerts for runs that never happen
 

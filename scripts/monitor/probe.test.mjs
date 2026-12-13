@@ -5,7 +5,7 @@ import { spawn } from 'node:child_process';
 import { mkdtempSync, writeFileSync, readdirSync, readFileSync, utimesSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
-import { CHECKS, classify, localVerdict, globalVerdict, toResults, advance, record, rotate, history, summarize, withLock, stateOf, retryIfBlind, minutesSinceMeasured, discardBrokenProbes, globalping } from './probe.mjs';
+import { CHECKS, classify, localVerdict, globalVerdict, toResults, advance, record, rotate, history, summarize, withLock, stateOf, retryIfBlind, minutesSinceMeasured, discardBrokenProbes, globalping, availabilityOf } from './probe.mjs';
 
 const tmp = () => mkdtempSync(path.join(tmpdir(), 'mon-'));
 const pikachu = CHECKS[0];
@@ -277,4 +277,16 @@ test('the control check reuses the probes and runs only when something looks dow
   assert.equal(posts.length, 2);
   assert.equal(posts[1].locations, 'm1');
   assert.ok(results.every((r) => r.category === 'no-probe'));
+});
+
+test('availability is only confirmed by a healthy measurement with no open incident', () => {
+  const open = { count: 3 };
+  assert.equal(availabilityOf('ok'), 'confirmed');
+  assert.equal(availabilityOf('ok', open), 'unconfirmed');
+  for (const v of ['no-data', 'no-probes', 'no-quota', 'incomplete:spain 1/5 without probe', 'line-down']) {
+    assert.equal(availabilityOf(v), 'unconfirmed', v);
+    assert.equal(availabilityOf(v, open), 'unconfirmed', v);
+  }
+  assert.equal(availabilityOf('partial:spain 4/5 (unreachable)', { count: 1 }), 'unconfirmed');
+  assert.equal(availabilityOf('partial:spain 4/5 (unreachable)', open), 'incident');
 });

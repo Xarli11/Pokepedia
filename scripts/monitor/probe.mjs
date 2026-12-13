@@ -326,6 +326,17 @@ export function globalVerdict(results) {
   return 'ok';
 }
 
+/**
+ * The only three things a run may claim about the site. Availability is
+ * confirmed solely by a healthy measurement with no incident left open.
+ */
+export function availabilityOf(verdict, open) {
+  const incident = open?.count >= 2;
+  if (isHealthy(verdict)) return incident ? 'unconfirmed' : 'confirmed';
+  if (isNeutral(verdict)) return 'unconfirmed';
+  return incident ? 'incident' : 'unconfirmed';
+}
+
 /** Runs `check` once more if nothing at all could be measured (not for quota). */
 export async function retryIfBlind(check, waitMs) {
   const first = await check();
@@ -456,7 +467,7 @@ export async function record(check, dir = DIR) {
       return {};
     }
   };
-  const { message, event, wentBlind, blindStreak, queue } = await withLock(dir, () => {
+  const { message, event, wentBlind, blindStreak, availability, queue } = await withLock(dir, () => {
     rotate(dir, month);
     appendFileSync(path.join(dir, `checks-${month}.jsonl`), JSON.stringify(entry) + '\n');
     const state = read();
@@ -466,7 +477,7 @@ export async function record(check, dir = DIR) {
     const blindness = wentBlind ? [`${entry.host} [${entry.source}] monitor cannot measure: ${entry.verdict} ${entry.errors?.join('; ') ?? ''}`] : [];
     const queue = [...(state.queue ?? []), ...(message ? [message] : []), ...blindness].slice(-50);
     replaceFile(file, JSON.stringify({ open, blind, queue }));
-    return { message, event, wentBlind, blindStreak: blind, queue };
+    return { message, event, wentBlind, blindStreak: blind, availability: availabilityOf(entry.verdict, open), queue };
   });
   // Network outside the lock; then drop only what was actually sent.
   const sent = await deliver(queue);
@@ -476,7 +487,7 @@ export async function record(check, dir = DIR) {
       replaceFile(file, JSON.stringify({ ...state, queue: (state.queue ?? []).filter((m) => !sent.includes(m)) }));
     });
   }
-  return { entry, message, event, wentBlind, blindStreak };
+  return { entry, message, event, wentBlind, blindStreak, availability };
 }
 
 export function summarize(entries) {
@@ -565,7 +576,7 @@ async function main(mode = 'local') {
   const check = mode === 'global'
     ? await retryIfBlind(globalCheck, Number(process.env.MONITOR_RETRY_MS ?? 20_000))
     : await localCheck();
-  const { entry, message, event, wentBlind, blindStreak } = await record(check);
+  const { entry, message, event, wentBlind, blindStreak, availability } = await record(check);
   console.log(entry.verdict, entry.path ?? '', entry.listedIps?.length ? `listed=${entry.listedIps.join(',')}` : '');
   for (const error of entry.errors ?? []) console.log(`monitor warning: ${error}`);
   if (entry.listedIps === null && entry.results.length) console.log('monitor warning: blocklist unavailable');
@@ -576,7 +587,7 @@ async function main(mode = 'local') {
   if (message) console.log('ALERT:', message);
   output({
     verdict: entry.verdict, state: stateOf(entry.verdict), incident: event ?? '',
-    measured: !isBlind(entry.verdict), blind: wentBlind ? 'opened' : '', blind_streak: blindStreak,
+    measured: !isBlind(entry.verdict), blind: wentBlind ? 'opened' : '', blind_streak: blindStreak, availability,
   });
   process.exitCode = entry.verdict === 'ok' ? 0 : 10;
 }

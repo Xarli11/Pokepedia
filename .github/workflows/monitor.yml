@@ -142,6 +142,40 @@ jobs:
           overwrite: true
           if-no-files-found: error
 
+      # A green run only means the workflow worked. This line says what is known
+      # about the site, and it is the first thing to read.
+      - name: What this run knows
+        if: always()
+        env:
+          AVAILABILITY: ${{ steps.check.outputs.availability }}
+          STATE: ${{ steps.check.outputs.state }}
+          VERDICT: ${{ steps.check.outputs.verdict }}
+        run: |
+          case "$AVAILABILITY" in
+            confirmed) headline="AVAILABILITY CONFIRMED" ;;
+            incident) headline="INCIDENT OPEN ($STATE)" ;;
+            unconfirmed) headline="NOT CONFIRMED ($STATE)" ;;
+            *) if [ "$STATE" = skipped ]; then headline="NOT MEASURED (another run just did)"; else headline="MONITOR FAILED, nothing known"; fi ;;
+          esac
+          echo "::notice title=$MONITOR_HOST::$headline $VERDICT"
+          echo "## $MONITOR_HOST: $headline" >> "$GITHUB_STEP_SUMMARY"
+
+      # A second external check, about the site itself: pinged only with
+      # confirmed availability, so silence or failure never reads as "up".
+      - name: Site status
+        if: matrix.host == 'pokepedia.app'
+        env:
+          SITE_STATUS_URL: ${{ secrets.SITE_STATUS_URL }}
+          AVAILABILITY: ${{ steps.check.outputs.availability }}
+        run: |
+          [ -n "$SITE_STATUS_URL" ] || exit 0
+          case "$AVAILABILITY" in
+            confirmed) suffix="" ;;
+            incident) suffix="/fail" ;;
+            *) exit 0 ;;
+          esac
+          curl -fsS -m 10 --retry 3 -o /dev/null "$SITE_STATUS_URL$suffix" || echo "::warning title=Monitor::site status not delivered"
+
       - name: Recovery
         if: steps.check.outputs.incident == 'recovered'
         run: echo "::notice title=Availability recovered::$MONITOR_HOST"
@@ -197,7 +231,6 @@ jobs:
           VERDICT: ${{ steps.check.outputs.verdict }}
         run: |
           echo "::warning title=NOT MEASURED (not an outage)::$MONITOR_HOST: $VERDICT"
-          echo "**NOT MEASURED** ($VERDICT): this run says nothing about the site." >> "$GITHUB_STEP_SUMMARY"
 
       # Once per blind streak, so one Globalping fault does not flood the inbox.
       - name: Monitor cannot measure
