@@ -5,6 +5,7 @@ All notable changes to Pokepedia are documented in this file.
 ## [Unreleased]
 
 ### Fixed
+- `www.pokepedia.app` answers a permanent redirect to `pokepedia.app` from the application itself, keeping path and query, in a single hop and before any rendering or upstream request. It no longer depends on a Cloudflare zone rule.
 - A visitor leaving while a page was still loading could leave that page (and others sharing its data) hanging for later visitors served by the same Worker isolate. Pending PokeAPI and Showdown/Smogon requests are no longer shared between requests; only resolved data is. Evolution chains now de-duplicate their lookups within one render.
 
 ## [0.15.0] - 2026-09-28
