@@ -5,10 +5,15 @@ on:
     - cron: '7,22,37,52 * * * *'
   workflow_dispatch:
     inputs:
+      source:
+        description: Who asked (the scheduler Worker sends "scheduler")
+        type: choice
+        options: [manual, scheduler]
+        default: manual
       simulate:
         description: Test a notification instead of checking the site
         type: choice
-        options: [none, incident, monitor-error]
+        options: [none, incident, monitor-error, recovery]
         default: none
   pull_request:
     paths: ['scripts/monitor/**', '.github/workflows/monitor.yml']
@@ -25,7 +30,8 @@ concurrency:
 jobs:
   test:
     name: monitor tests
-    if: github.event_name != 'schedule'
+    # Not on every tick: a failing test would look like a monitoring alert.
+    if: github.event_name == 'pull_request' || (github.event_name == 'workflow_dispatch' && inputs.source != 'scheduler')
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
@@ -33,7 +39,7 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: '22'
-      - run: node --test scripts/monitor/probe.test.mjs
+      - run: node --test scripts/monitor/probe.test.mjs scripts/monitor/scheduler/worker.test.mjs
 
   probe:
     name: ${{ matrix.host }}
@@ -84,6 +90,8 @@ jobs:
         id: check
         env:
           GLOBALPING_TOKEN: ${{ secrets.GLOBALPING_TOKEN }}
+          # Automatic runs skip if another one has just measured; manual runs never do.
+          MONITOR_MIN_INTERVAL_MIN: ${{ (github.event_name == 'schedule' || inputs.source == 'scheduler') && '10' || '0' }}
         run: |
           code=0
           node scripts/monitor/probe.mjs global > check.txt 2>&1 || code=$?
@@ -135,36 +143,116 @@ jobs:
           overwrite: true
           if-no-files-found: error
 
+      # A green run only means the workflow worked. This line says what is known
+      # about the site, and it is the first thing to read.
+      - name: What this run knows
+        if: always()
+        env:
+          AVAILABILITY: ${{ steps.check.outputs.availability }}
+          STATE: ${{ steps.check.outputs.state }}
+          VERDICT: ${{ steps.check.outputs.verdict }}
+        run: |
+          case "$AVAILABILITY" in
+            confirmed) headline="AVAILABILITY CONFIRMED" ;;
+            incident) headline="INCIDENT OPEN ($STATE)" ;;
+            unconfirmed) headline="NOT CONFIRMED ($STATE)" ;;
+            *) if [ "$STATE" = skipped ]; then headline="NOT MEASURED (another run just did)"; else headline="MONITOR FAILED, nothing known"; fi ;;
+          esac
+          echo "::notice title=$MONITOR_HOST::$headline $VERDICT"
+          echo "## $MONITOR_HOST: $headline" >> "$GITHUB_STEP_SUMMARY"
+
+      # A second external check, about the site itself: pinged only with
+      # confirmed availability, so silence or failure never reads as "up".
+      - name: Site status
+        if: matrix.host == 'pokepedia.app'
+        env:
+          SITE_STATUS_URL: ${{ secrets.SITE_STATUS_URL }}
+          AVAILABILITY: ${{ steps.check.outputs.availability }}
+        run: |
+          [ -n "$SITE_STATUS_URL" ] || exit 0
+          case "$AVAILABILITY" in
+            confirmed) suffix="" ;;
+            incident) suffix="/fail" ;;
+            *) exit 0 ;;
+          esac
+          curl -fsS -m 10 --retry 3 -o /dev/null "$SITE_STATUS_URL$suffix" || echo "::warning title=Monitor::site status not delivered"
+
       - name: Recovery
         if: steps.check.outputs.incident == 'recovered'
         run: echo "::notice title=Availability recovered::$MONITOR_HOST"
 
+      # Dead man's switch: an external service warns when these pings stop, which
+      # covers the scheduler, its token and GitHub itself. Optional secret.
+      - name: Heartbeat
+        if: always() && matrix.host == 'pokepedia.app' && steps.check.outputs.state != 'skipped'
+        env:
+          HEARTBEAT_URL: ${{ secrets.HEARTBEAT_URL }}
+          MEASURED: ${{ steps.check.outputs.measured }}
+          BLIND_STREAK: ${{ steps.check.outputs.blind_streak }}
+        run: |
+          if [ -z "$HEARTBEAT_URL" ]; then
+            echo "::warning title=Monitor::HEARTBEAT_URL not set: nobody is told if runs stop"
+            exit 0
+          fi
+          # One blind run can be a passing API fault: say nothing, the grace
+          # period covers it. From the second on, or after a crash, report it.
+          suffix=""
+          if [ "$MEASURED" != true ]; then
+            [ "${BLIND_STREAK:-2}" -ge 2 ] || exit 0
+            suffix="/fail"
+          fi
+          curl -fsS -m 10 --retry 3 -o /dev/null "$HEARTBEAT_URL$suffix" || echo "::warning title=Monitor::heartbeat not delivered"
+
       - name: Availability incident
-        if: steps.check.outputs.incident == 'opened'
+        if: steps.check.outputs.incident == 'opened' && steps.check.outputs.state == 'outage'
         env:
           VERDICT: ${{ steps.check.outputs.verdict }}
         run: |
           echo "::error title=Availability incident::$MONITOR_HOST: $VERDICT"
           exit 1
 
+      - name: Challenge incident
+        if: steps.check.outputs.incident == 'opened' && steps.check.outputs.state == 'challenge'
+        env:
+          VERDICT: ${{ steps.check.outputs.verdict }}
+        run: |
+          echo "::error title=Challenge incident::$MONITOR_HOST: visitors are being challenged ($VERDICT)"
+          exit 1
+
+      - name: Partial measurement
+        if: steps.check.outputs.state == 'no-measurement' && steps.check.outputs.measured == 'true'
+        env:
+          VERDICT: ${{ steps.check.outputs.verdict }}
+        run: |
+          echo "::warning title=Partial measurement::$MONITOR_HOST: $VERDICT"
+
+      - name: No measurement
+        if: steps.check.outputs.measured == 'false'
+        env:
+          VERDICT: ${{ steps.check.outputs.verdict }}
+        run: |
+          echo "::warning title=NOT MEASURED (not an outage)::$MONITOR_HOST: $VERDICT"
+
+      # Once per blind streak, so one Globalping fault does not flood the inbox.
       - name: Monitor cannot measure
         if: steps.check.outputs.blind == 'opened'
         env:
           VERDICT: ${{ steps.check.outputs.verdict }}
         run: |
-          echo "::error title=Monitor failure::$MONITOR_HOST: two runs without data ($VERDICT)"
+          echo "::error title=Monitor problem, not an outage::$MONITOR_HOST: two runs without data ($VERDICT)"
           exit 1
 
   # End-to-end test of both failure paths, with its own throwaway history.
   notification-test:
     name: notification test (${{ inputs.simulate }})
-    if: github.event_name == 'workflow_dispatch' && inputs.simulate != 'none'
+    if: github.event_name == 'workflow_dispatch' && (inputs.simulate == 'incident' || inputs.simulate == 'monitor-error')
     runs-on: ubuntu-latest
     timeout-minutes: 10
     env:
       MONITOR_HOST: ${{ inputs.simulate == 'incident' && 'no-such-host.pokepedia.app' || 'pokepedia.app' }}
       MONITOR_DIR: ${{ github.workspace }}/simulation
       GLOBALPING_TOKEN: ${{ inputs.simulate == 'monitor-error' && 'invalid-on-purpose' || '' }}
+      MONITOR_RETRY_MS: '1000'
     defaults:
       run:
         shell: bash
@@ -190,9 +278,54 @@ jobs:
       - name: Monitor cannot measure (simulated)
         if: steps.check.outputs.blind == 'opened'
         run: |
-          echo "::error title=Monitor failure (TEST)::simulated: the monitor cannot measure"
+          echo "::error title=Monitor problem (TEST)::simulated: the monitor cannot measure"
           exit 1
       - name: The simulation must have failed above
         run: |
           echo "::error title=Monitor failure::the simulation raised nothing"
+          exit 1
+
+  # Opens an incident against a host that does not exist, then measures the real
+  # site until it closes. Throwaway history; succeeds if the recovery is seen.
+  recovery-test:
+    name: notification test (recovery)
+    if: github.event_name == 'workflow_dispatch' && inputs.simulate == 'recovery'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    env:
+      MONITOR_DIR: ${{ github.workspace }}/simulation
+      GLOBALPING_TOKEN: ${{ secrets.GLOBALPING_TOKEN }}
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - name: Outage, then recovery
+        run: |
+          run() {
+            : > out
+            code=0
+            GITHUB_OUTPUT=out MONITOR_HOST="$1" node scripts/monitor/probe.mjs global > check.txt 2>&1 || code=$?
+            head -1 check.txt
+            grep -E '^(incident|availability)=' out | tr '\n' ' '; echo
+            test "$code" -eq 0 -o "$code" -eq 10
+          }
+          run no-such-host.pokepedia.app
+          run no-such-host.pokepedia.app
+          grep -qx 'incident=opened' out
+          grep -qx 'availability=incident' out
+          # The first healthy check must not close it, nor claim availability.
+          for attempt in 1 2 3 4; do
+            run pokepedia.app
+            if grep -qx 'incident=recovered' out; then
+              grep -qx 'availability=confirmed' out
+              echo "::notice title=Recovery (TEST)::seen after $attempt healthy attempt(s)"
+              exit 0
+            fi
+            ! grep -qx 'availability=confirmed' out
+          done
+          echo "::error title=Monitor failure::the recovery was never seen"
           exit 1

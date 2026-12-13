@@ -1,0 +1,17 @@
+name = "pokepedia-monitor-scheduler"
+main = "worker.mjs"
+compatibility_date = "2025-01-01"
+workers_dev = false
+preview_urls = false
+
+[triggers]
+crons = ["*/15 * * * *"]
+
+[vars]
+GITHUB_REPOSITORY = "Xarli11/Pokepedia"
+MONITOR_REF = "main" # branch whose workflow is started
+
+[observability]
+enabled = true
+
+# Secret, never in this file: wrangler secret put GITHUB_TOKEN

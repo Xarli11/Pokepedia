@@ -5,7 +5,7 @@ import { spawn } from 'node:child_process';
 import { mkdtempSync, writeFileSync, readdirSync, readFileSync, utimesSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
-import { CHECKS, classify, localVerdict, globalVerdict, toResults, advance, record, rotate, history, summarize, withLock } from './probe.mjs';
+import { CHECKS, classify, localVerdict, globalVerdict, toResults, advance, record, rotate, history, summarize, withLock, stateOf, retryIfBlind, minutesSinceMeasured, discardBrokenProbes, globalping, availabilityOf } from './probe.mjs';
 
 const tmp = () => mkdtempSync(path.join(tmpdir(), 'mon-'));
 const pikachu = CHECKS[0];
@@ -81,6 +81,8 @@ test('incidents: two failures open, a healthy check closes, neutral checks do no
     assert.equal(state.open.count, 2, neutral);
   }
   state = advance(state.open, e(30, 'challenged:abroad 1/2'));
+  assert.equal(state.event, undefined, 'one healthy check is not a recovery');
+  state = advance(state.open, e(45, 'ok'));
   assert.match(state.message, /recovered after 30 min/);
   assert.equal(state.event, 'recovered');
   assert.equal(advance(advance(undefined, e(0, 'challenged:spain 1/5')).open, e(5, 'challenged:spain 1/5')).open.count, 2);
@@ -163,7 +165,128 @@ test('report separates available, connected, challenged and unmeasured', () => {
     g(45, 'challenged:spain 1/1', 'challenge', false),
     g(60, 'no-probes', 'no-probe', false),
   ]).join('\n');
-  assert.match(text, /global: 4 checks, 1 ok, 1 challenged, 2 failed, 1 without data, 1 incident\(s\), 30 min/);
+  assert.match(text, /global: 4 checks, 1 ok, 1 challenged, 2 failed, 1 without data, 1 incident\(s\), 45 min/);
   assert.match(text, /of 3 bad checks, 2 had a listed address/);
   assert.match(text, /ES Movistar\s+25\.0%\s+1\/2\/4, 1 challenged, 1 without probe/);
+});
+
+test('outage, challenge and missing measurement are different states', () => {
+  assert.equal(stateOf('ok'), 'up');
+  assert.equal(stateOf('partial:spain 4/5 (unreachable)'), 'outage');
+  assert.equal(stateOf('down:global (http-error)'), 'outage');
+  assert.equal(stateOf('challenged:spain 1/5'), 'challenge');
+  assert.equal(stateOf('challenged:abroad 1/2'), 'challenge');
+  for (const v of ['no-data', 'no-probes', 'no-quota', 'incomplete:spain 1/5 without probe', 'line-down']) {
+    assert.equal(stateOf(v), 'no-measurement', v);
+  }
+});
+
+test('a blind check is retried once, but not when the quota is gone', async () => {
+  const runs = async (...verdicts) => {
+    let calls = 0;
+    const result = await retryIfBlind(async () => ({ verdict: verdicts[calls++] }), 1);
+    return [result.verdict, calls];
+  };
+  assert.deepEqual(await runs('no-data', 'ok'), ['ok', 2]);
+  assert.deepEqual(await runs('no-data', 'no-data', 'ok'), ['no-data', 2]);
+  assert.deepEqual(await runs('no-quota', 'ok'), ['no-quota', 1]);
+  assert.deepEqual(await runs('down:global (unreachable)', 'ok'), ['down:global (unreachable)', 1]);
+});
+
+test('a second scheduler only measures when the last measurement is old', async () => {
+  const entries = [{ source: 'global', at: at(0), verdict: 'ok' }, { source: 'global', at: at(12), verdict: 'no-data' }];
+  assert.equal(minutesSinceMeasured(entries, 'global', Date.parse(at(14))), 14);
+  assert.equal(minutesSinceMeasured([], 'global'), Infinity);
+  const dir = tmp();
+  await record({ source: 'global', host: 'h', verdict: 'ok', results: [] }, dir);
+  const out = path.join(dir, 'outputs');
+  const { code, out: log } = await cli({ MONITOR_DIR: dir, MONITOR_MIN_INTERVAL_MIN: '10', GITHUB_OUTPUT: out }, 'global');
+  assert.equal(code, 0);
+  assert.match(log, /skipped: last measurement 0 min ago/);
+  assert.equal(readFileSync(out, 'utf8'), 'state=skipped\n');
+  assert.equal(history(dir).length, 1);
+});
+
+test('report shows the hours nobody measured', () => {
+  const g = (min) => ({ at: at(min), source: 'global', verdict: 'ok', results: [] });
+  assert.match(summarize([g(0), g(15), g(195)]).join('\n'), /coverage: 3 measured checks, longest gap 180 min, 1 gap\(s\) over 30 min totalling 180 min/);
+});
+
+test('a challenge incident that becomes an outage is announced again, once', () => {
+  const e = (min, verdict) => ({ at: at(min), verdict, host: 'h', source: 'global' });
+  let state = advance(undefined, e(0, 'challenged:spain 1/5'));
+  state = advance(state.open, e(15, 'challenged:spain 1/5'));
+  state = advance(state.open, e(30, 'partial:spain 4/5 (unreachable)'));
+  assert.equal(state.event, 'opened');
+  assert.match(state.message, /partial:spain 4\/5/);
+  assert.equal(advance(state.open, e(45, 'partial:spain 4/5 (unreachable)')).event, undefined);
+});
+
+test('a flapping partial outage alerts once', () => {
+  const e = (min, verdict) => ({ at: at(min), verdict, host: 'h', source: 'global' });
+  const down = 'partial:spain 1/5 (bad-content)';
+  let open;
+  const events = [down, down, 'ok', down, 'ok', down, down, 'ok', 'ok'].map((verdict, i) => {
+    const state = advance(open, e(i * 15, verdict));
+    open = state.open;
+    return state.event;
+  }).filter(Boolean);
+  assert.deepEqual(events, ['opened', 'recovered']);
+});
+
+test('automatic runs released together after a delay measure only once', async () => {
+  const dir = tmp();
+  await record({ source: 'global', host: 'h', verdict: 'ok', results: [] }, dir);
+  for (let i = 0; i < 3; i++) {
+    assert.match((await cli({ MONITOR_DIR: dir, MONITOR_MIN_INTERVAL_MIN: '10' }, 'global')).out, /skipped/);
+  }
+  assert.equal(history(dir).length, 1);
+});
+
+test('a probe that cannot reach an unrelated site either is not an outage', () => {
+  const probe = (asn) => ({ country: 'ES', asn, city: 'Madrid' });
+  const results = [3352, 12479].map((asn) => ({ ...probe(asn), family: 4, category: 'unreachable' }));
+  const kept = discardBrokenProbes(results, [
+    { probe: probe(3352), result: { status: 'failed' } },
+    { probe: probe(12479), result: { status: 'finished' } },
+  ]);
+  assert.deepEqual(kept.map((r) => r.category), ['no-probe', 'unreachable']);
+});
+
+test('Globalping faults are never read as the site being down', async (t) => {
+  const probe = { country: 'ES', asn: 3352, city: 'Madrid' };
+  for (const result of [{ status: 'in-progress' }, { status: 'failed', rawOutput: 'connect ENETUNREACH 1.2.3.4:443 - Local (0.0.0.0:0)' }, { status: 'offline' }]) {
+    assert.equal(toResults([{ probe, result }], 4, CHECKS[0])[0].category, 'no-probe', result.status);
+  }
+  t.mock.method(globalThis, 'fetch', async () => new Response('', { status: 503 }));
+  await assert.rejects(globalping(4, CHECKS[0]), /HTTP 503/);
+});
+
+test('the control check reuses the probes and runs only when something looks down', async (t) => {
+  t.mock.method(globalThis, 'setTimeout', (fn) => queueMicrotask(fn));
+  const probe = { country: 'ES', asn: 3352, city: 'Madrid', network: 'x' };
+  const posts = [];
+  t.mock.method(globalThis, 'fetch', async (url, init = {}) => {
+    if (init.method === 'POST') {
+      posts.push(JSON.parse(init.body));
+      return Response.json({ id: `m${posts.length}` }, { status: 202 });
+    }
+    return Response.json({ status: 'finished', results: [{ probe, result: { status: 'failed', rawOutput: 'Request timed out' } }] });
+  });
+  const results = await globalping(4, CHECKS[0]);
+  assert.equal(posts.length, 2);
+  assert.equal(posts[1].locations, 'm1');
+  assert.ok(results.every((r) => r.category === 'no-probe'));
+});
+
+test('availability is only confirmed by a healthy measurement with no open incident', () => {
+  const open = { count: 3 };
+  assert.equal(availabilityOf('ok'), 'confirmed');
+  assert.equal(availabilityOf('ok', open), 'unconfirmed');
+  for (const v of ['no-data', 'no-probes', 'no-quota', 'incomplete:spain 1/5 without probe', 'line-down']) {
+    assert.equal(availabilityOf(v), 'unconfirmed', v);
+    assert.equal(availabilityOf(v, open), 'unconfirmed', v);
+  }
+  assert.equal(availabilityOf('partial:spain 4/5 (unreachable)', { count: 1 }), 'unconfirmed');
+  assert.equal(availabilityOf('partial:spain 4/5 (unreachable)', open), 'incident');
 });
