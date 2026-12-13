@@ -7,6 +7,8 @@ export default defineConfig({
   site: 'https://pokepedia.app',
   output: 'server',
   adapter: cloudflare({
+    // Redirects www before Astro sees the request.
+    workerEntryPoint: { path: 'src/worker.ts' },
     platformProxy: {
       enabled: true,
     },

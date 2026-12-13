@@ -10,7 +10,7 @@
     "check": "astro check",
     "test": "vitest run",
     "test:watch": "vitest",
-    "test:workerd": "astro build && node scripts/workerd-concurrency-check.mjs",
+    "test:workerd": "astro build && node scripts/workerd-redirect-check.mjs && node scripts/workerd-concurrency-check.mjs",
     "data:audit": "tsx scripts/data-audit.ts",
     "data:items-seo": "tsx scripts/item-seo-manifest.ts",
     "data:catalogs": "tsx scripts/generate-catalogs.ts",

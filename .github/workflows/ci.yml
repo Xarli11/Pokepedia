@@ -29,3 +29,6 @@ jobs:
 
       - name: Build
         run: npm run build
+
+      - name: Worker entry checks
+        run: node scripts/workerd-redirect-check.mjs
