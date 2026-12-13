@@ -57,7 +57,9 @@ the secret the run only warns. The report also shows gaps between measurements.
 
 ### Deploying the scheduler
 
-Only after the workflow change is on `main` (it uses the `source` input).
+To validate it before merging, deploy it pointing at the branch:
+`npx wrangler deploy --var MONITOR_REF:<branch>`. After merging, deploy again
+without `--var`, so it starts `main`.
 
 1. GitHub → Settings → Developer settings → Fine-grained token: this repository
    only, **Actions: Read and write**, with an expiry date (renew it: the

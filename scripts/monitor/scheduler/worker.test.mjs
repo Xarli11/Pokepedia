@@ -32,6 +32,12 @@ test('dispatches the workflow on main when nothing is running', async (t) => {
   assert.deepEqual(JSON.parse(calls[1].body), { ref: 'main', inputs: { source: 'scheduler' } });
 });
 
+test('a branch can be dispatched to validate the Worker before merging', async (t) => {
+  const calls = github(t, []);
+  await tick({ ...env, MONITOR_REF: 'feat/x' }, NOW);
+  assert.equal(JSON.parse(calls[1].body).ref, 'feat/x');
+});
+
 test('does not dispatch twice', async (t) => {
   const calls = github(t, [run(2, 'in_progress')]);
   assert.equal(await tick(env, NOW), 'skipped');

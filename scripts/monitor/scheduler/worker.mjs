@@ -34,7 +34,7 @@ export async function tick(env, now = Date.now()) {
   };
   const { workflow_runs: runs } = await (await api('/runs?per_page=10')).json();
   if (alreadyRunning(runs, now)) return 'skipped';
-  await api('/dispatches', { method: 'POST', body: JSON.stringify({ ref: 'main', inputs: { source: 'scheduler' } }) });
+  await api('/dispatches', { method: 'POST', body: JSON.stringify({ ref: env.MONITOR_REF || 'main', inputs: { source: 'scheduler' } }) });
   return 'dispatched';
 }
 

@@ -9,6 +9,7 @@ crons = ["*/15 * * * *"]
 
 [vars]
 GITHUB_REPOSITORY = "Xarli11/Pokepedia"
+MONITOR_REF = "main" # branch whose workflow is started
 
 [observability]
 enabled = true
