@@ -13,7 +13,7 @@ on:
       simulate:
         description: Test a notification instead of checking the site
         type: choice
-        options: [none, incident, monitor-error]
+        options: [none, incident, monitor-error, recovery]
         default: none
   pull_request:
     paths: ['scripts/monitor/**', '.github/workflows/monitor.yml']
@@ -30,7 +30,8 @@ concurrency:
 jobs:
   test:
     name: monitor tests
-    if: github.event_name != 'schedule'
+    # Not on every tick: a failing test would look like a monitoring alert.
+    if: github.event_name == 'pull_request' || (github.event_name == 'workflow_dispatch' && inputs.source != 'scheduler')
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
@@ -244,7 +245,7 @@ jobs:
   # End-to-end test of both failure paths, with its own throwaway history.
   notification-test:
     name: notification test (${{ inputs.simulate }})
-    if: github.event_name == 'workflow_dispatch' && inputs.simulate != 'none'
+    if: github.event_name == 'workflow_dispatch' && (inputs.simulate == 'incident' || inputs.simulate == 'monitor-error')
     runs-on: ubuntu-latest
     timeout-minutes: 10
     env:
@@ -282,4 +283,49 @@ jobs:
       - name: The simulation must have failed above
         run: |
           echo "::error title=Monitor failure::the simulation raised nothing"
+          exit 1
+
+  # Opens an incident against a host that does not exist, then measures the real
+  # site until it closes. Throwaway history; succeeds if the recovery is seen.
+  recovery-test:
+    name: notification test (recovery)
+    if: github.event_name == 'workflow_dispatch' && inputs.simulate == 'recovery'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    env:
+      MONITOR_DIR: ${{ github.workspace }}/simulation
+      GLOBALPING_TOKEN: ${{ secrets.GLOBALPING_TOKEN }}
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - name: Outage, then recovery
+        run: |
+          run() {
+            : > out
+            code=0
+            GITHUB_OUTPUT=out MONITOR_HOST="$1" node scripts/monitor/probe.mjs global > check.txt 2>&1 || code=$?
+            head -1 check.txt
+            grep -E '^(incident|availability)=' out | tr '\n' ' '; echo
+            test "$code" -eq 0 -o "$code" -eq 10
+          }
+          run no-such-host.pokepedia.app
+          run no-such-host.pokepedia.app
+          grep -qx 'incident=opened' out
+          grep -qx 'availability=incident' out
+          # The first healthy check must not close it, nor claim availability.
+          for attempt in 1 2 3 4; do
+            run pokepedia.app
+            if grep -qx 'incident=recovered' out; then
+              grep -qx 'availability=confirmed' out
+              echo "::notice title=Recovery (TEST)::seen after $attempt healthy attempt(s)"
+              exit 0
+            fi
+            ! grep -qx 'availability=confirmed' out
+          done
+          echo "::error title=Monitor failure::the recovery was never seen"
           exit 1
