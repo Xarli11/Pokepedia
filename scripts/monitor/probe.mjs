@@ -58,6 +58,16 @@ const isBlind = (v) => /^(no-data|no-probes|no-quota)/.test(v);
 // but it is not counted as full availability either.
 const isHealthy = (v) => v === 'ok' || v.startsWith('challenged:abroad');
 
+/**
+ * What a verdict says about the site. Missing measurements are their own state:
+ * they are neither an outage nor proof that the site works.
+ */
+export function stateOf(verdict) {
+  if (isNeutral(verdict)) return 'no-measurement';
+  if (verdict === 'ok') return 'up';
+  return verdict.startsWith('challenged') ? 'challenge' : 'outage';
+}
+
 /** What one response means. `finished` is false when no HTTP answer arrived. */
 export function classify({ finished, status, mitigated, body = '', robotsTag }, check, host = HOST) {
   if (!finished || status === undefined) return 'unreachable';
@@ -284,6 +294,20 @@ export function globalVerdict(results) {
   return 'ok';
 }
 
+/** Runs `check` once more if nothing at all could be measured (not for quota). */
+export async function retryIfBlind(check, waitMs) {
+  const first = await check();
+  if (!isBlind(first.verdict) || first.verdict === 'no-quota') return first;
+  await sleep(waitMs);
+  return check();
+}
+
+/** Minutes since the last check that measured something, or Infinity. */
+export function minutesSinceMeasured(entries, source, now = Date.now()) {
+  const last = entries.filter((e) => e.source === source && !isBlind(e.verdict)).map((e) => Date.parse(e.at));
+  return last.length ? (now - Math.max(...last)) / 60_000 : Infinity;
+}
+
 /**
  * Incident bookkeeping: two bad checks in a row open one, the first good one
  * closes it. Returns the new state and, when something changed, a message.
@@ -296,7 +320,10 @@ export function advance(open, entry) {
     return { open: undefined, event: 'recovered', message: `${entry.host} [${entry.source}] recovered after ${minutes} min` };
   }
   const next = open ? { ...open, count: open.count + 1 } : { since: entry.at, count: 1, verdict: entry.verdict };
-  if (next.count !== 2) return { open: next };
+  // An incident that started as a challenge and became an outage is news again.
+  const escalated = next.count > 2 && stateOf(next.verdict) === 'challenge' && stateOf(entry.verdict) === 'outage';
+  if (escalated) next.verdict = entry.verdict;
+  if (next.count !== 2 && !escalated) return { open: next };
   return { open: next, event: 'opened', message: `${entry.host} [${entry.source}] ${entry.verdict} since ${next.since}` };
 }
 
@@ -444,6 +471,13 @@ export function summarize(entries) {
     const bad = own.filter((e) => !isHealthy(e.verdict));
     lines.push(`  hayahora: of ${bad.length} bad checks, ${bad.filter((e) => e.listedIps?.length).length} had a listed address; ${own.filter((e) => e.verdict === 'ok' && e.listedIps?.length).length} passed despite one`);
   }
+  // Did the checks actually run? Hours without one are unknown, not available.
+  const times = entries.filter((e) => e.source === 'global' && !isBlind(e.verdict)).map((e) => Date.parse(e.at)).sort((a, b) => a - b);
+  if (times.length > 1) {
+    const gaps = times.slice(1).map((t, i) => (t - times[i]) / 60_000);
+    const late = gaps.filter((g) => g > 30);
+    lines.push(`coverage: ${times.length} measured checks, longest gap ${Math.round(Math.max(...gaps))} min, ${late.length} gap(s) over 30 min totalling ${Math.round(late.reduce((a, g) => a + g, 0))} min`);
+  }
   // Per operator / vantage point (Globalping, IPv4).
   const networks = new Map();
   for (const e of entries.filter((x) => x.source === 'global')) {
@@ -473,7 +507,22 @@ export function summarize(entries) {
 async function main(mode = 'local') {
   if (mode === 'report') return console.log(summarize(history(DIR)).join('\n'));
   if (!['local', 'global'].includes(mode)) throw new Error(`unknown mode: ${mode}`);
-  const { entry, message, event, wentBlind } = await record(mode === 'global' ? await globalCheck() : await localCheck());
+  const output = (values) => {
+    if (process.env.GITHUB_OUTPUT) appendFileSync(process.env.GITHUB_OUTPUT, Object.entries(values).map(([k, v]) => `${k}=${v}\n`).join(''));
+  };
+  // Two schedulers may fire close together: the second one does not measure.
+  const minInterval = Number(process.env.MONITOR_MIN_INTERVAL_MIN ?? 0);
+  if (mode === 'global' && minInterval > 0) {
+    const age = minutesSinceMeasured(history(DIR), 'global');
+    if (age < minInterval) {
+      output({ state: 'skipped' });
+      return console.log(`skipped: last measurement ${Math.round(age)} min ago`);
+    }
+  }
+  const check = mode === 'global'
+    ? await retryIfBlind(globalCheck, Number(process.env.MONITOR_RETRY_MS ?? 20_000))
+    : await localCheck();
+  const { entry, message, event } = await record(check);
   console.log(entry.verdict, entry.path ?? '', entry.listedIps?.length ? `listed=${entry.listedIps.join(',')}` : '');
   for (const error of entry.errors ?? []) console.log(`monitor warning: ${error}`);
   if (entry.listedIps === null && entry.results.length) console.log('monitor warning: blocklist unavailable');
@@ -482,9 +531,7 @@ async function main(mode = 'local') {
       r.category, r.status ?? '', r.error ?? '', r.timings ? `ttfb=${r.timings.firstByte}` : r.ttfb != null ? `ttfb=${r.ttfb}` : '');
   }
   if (message) console.log('ALERT:', message);
-  if (process.env.GITHUB_OUTPUT) {
-    appendFileSync(process.env.GITHUB_OUTPUT, `verdict=${entry.verdict}\nincident=${event ?? ''}\nblind=${wentBlind ? 'opened' : ''}\n`);
-  }
+  output({ verdict: entry.verdict, state: stateOf(entry.verdict), incident: event ?? '', measured: !isBlind(entry.verdict) });
   process.exitCode = entry.verdict === 'ok' ? 0 : 10;
 }
 

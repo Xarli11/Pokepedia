@@ -5,6 +5,11 @@ on:
     - cron: '7,22,37,52 * * * *'
   workflow_dispatch:
     inputs:
+      source:
+        description: Who asked (the scheduler Worker sends "scheduler")
+        type: choice
+        options: [manual, scheduler]
+        default: manual
       simulate:
         description: Test a notification instead of checking the site
         type: choice
@@ -33,7 +38,7 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: '22'
-      - run: node --test scripts/monitor/probe.test.mjs
+      - run: node --test scripts/monitor/probe.test.mjs scripts/monitor/scheduler/worker.test.mjs
 
   probe:
     name: ${{ matrix.host }}
@@ -84,6 +89,8 @@ jobs:
         id: check
         env:
           GLOBALPING_TOKEN: ${{ secrets.GLOBALPING_TOKEN }}
+          # Automatic runs skip if another one has just measured; manual runs never do.
+          MONITOR_MIN_INTERVAL_MIN: ${{ (github.event_name == 'schedule' || inputs.source == 'scheduler') && '10' || '0' }}
         run: |
           code=0
           node scripts/monitor/probe.mjs global > check.txt 2>&1 || code=$?
@@ -139,20 +146,52 @@ jobs:
         if: steps.check.outputs.incident == 'recovered'
         run: echo "::notice title=Availability recovered::$MONITOR_HOST"
 
+      # Dead man's switch: an external service warns when these pings stop, which
+      # covers the scheduler, its token and GitHub itself. Optional secret.
+      - name: Heartbeat
+        if: always() && matrix.host == 'pokepedia.app' && steps.check.outputs.state != 'skipped'
+        env:
+          HEARTBEAT_URL: ${{ secrets.HEARTBEAT_URL }}
+          MEASURED: ${{ steps.check.outputs.measured }}
+        run: |
+          if [ -z "$HEARTBEAT_URL" ]; then
+            echo "::warning title=Monitor::HEARTBEAT_URL not set: nobody is told if runs stop"
+            exit 0
+          fi
+          suffix=""
+          [ "$MEASURED" = true ] || suffix="/fail"
+          curl -fsS -m 10 --retry 3 -o /dev/null "$HEARTBEAT_URL$suffix" || echo "::warning title=Monitor::heartbeat not delivered"
+
       - name: Availability incident
-        if: steps.check.outputs.incident == 'opened'
+        if: steps.check.outputs.incident == 'opened' && steps.check.outputs.state == 'outage'
         env:
           VERDICT: ${{ steps.check.outputs.verdict }}
         run: |
           echo "::error title=Availability incident::$MONITOR_HOST: $VERDICT"
           exit 1
 
-      - name: Monitor cannot measure
-        if: steps.check.outputs.blind == 'opened'
+      - name: Challenge incident
+        if: steps.check.outputs.incident == 'opened' && steps.check.outputs.state == 'challenge'
         env:
           VERDICT: ${{ steps.check.outputs.verdict }}
         run: |
-          echo "::error title=Monitor failure::$MONITOR_HOST: two runs without data ($VERDICT)"
+          echo "::error title=Challenge incident::$MONITOR_HOST: visitors are being challenged ($VERDICT)"
+          exit 1
+
+      - name: Partial measurement
+        if: steps.check.outputs.state == 'no-measurement' && steps.check.outputs.measured == 'true'
+        env:
+          VERDICT: ${{ steps.check.outputs.verdict }}
+        run: |
+          echo "::warning title=Partial measurement::$MONITOR_HOST: $VERDICT"
+
+      # Never green: without data nobody knows whether the site works.
+      - name: No measurement
+        if: steps.check.outputs.measured == 'false'
+        env:
+          VERDICT: ${{ steps.check.outputs.verdict }}
+        run: |
+          echo "::error title=No measurement::$MONITOR_HOST: nothing could be measured ($VERDICT)"
           exit 1
 
   # End-to-end test of both failure paths, with its own throwaway history.
@@ -165,6 +204,7 @@ jobs:
       MONITOR_HOST: ${{ inputs.simulate == 'incident' && 'no-such-host.pokepedia.app' || 'pokepedia.app' }}
       MONITOR_DIR: ${{ github.workspace }}/simulation
       GLOBALPING_TOKEN: ${{ inputs.simulate == 'monitor-error' && 'invalid-on-purpose' || '' }}
+      MONITOR_RETRY_MS: '1000'
     defaults:
       run:
         shell: bash
@@ -187,10 +227,10 @@ jobs:
         run: |
           echo "::error title=Availability incident (TEST)::simulated outage, the site is not affected"
           exit 1
-      - name: Monitor cannot measure (simulated)
-        if: steps.check.outputs.blind == 'opened'
+      - name: No measurement (simulated)
+        if: steps.check.outputs.measured == 'false'
         run: |
-          echo "::error title=Monitor failure (TEST)::simulated: the monitor cannot measure"
+          echo "::error title=No measurement (TEST)::simulated: the monitor cannot measure"
           exit 1
       - name: The simulation must have failed above
         run: |
