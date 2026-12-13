@@ -5,7 +5,7 @@ import { spawn } from 'node:child_process';
 import { mkdtempSync, writeFileSync, readdirSync, readFileSync, utimesSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
-import { CHECKS, classify, localVerdict, globalVerdict, toResults, advance, record, rotate, history, summarize, withLock, stateOf, retryIfBlind, minutesSinceMeasured } from './probe.mjs';
+import { CHECKS, classify, localVerdict, globalVerdict, toResults, advance, record, rotate, history, summarize, withLock, stateOf, retryIfBlind, minutesSinceMeasured, discardBrokenProbes, globalping } from './probe.mjs';
 
 const tmp = () => mkdtempSync(path.join(tmpdir(), 'mon-'));
 const pikachu = CHECKS[0];
@@ -81,6 +81,8 @@ test('incidents: two failures open, a healthy check closes, neutral checks do no
     assert.equal(state.open.count, 2, neutral);
   }
   state = advance(state.open, e(30, 'challenged:abroad 1/2'));
+  assert.equal(state.event, undefined, 'one healthy check is not a recovery');
+  state = advance(state.open, e(45, 'ok'));
   assert.match(state.message, /recovered after 30 min/);
   assert.equal(state.event, 'recovered');
   assert.equal(advance(advance(undefined, e(0, 'challenged:spain 1/5')).open, e(5, 'challenged:spain 1/5')).open.count, 2);
@@ -163,7 +165,7 @@ test('report separates available, connected, challenged and unmeasured', () => {
     g(45, 'challenged:spain 1/1', 'challenge', false),
     g(60, 'no-probes', 'no-probe', false),
   ]).join('\n');
-  assert.match(text, /global: 4 checks, 1 ok, 1 challenged, 2 failed, 1 without data, 1 incident\(s\), 30 min/);
+  assert.match(text, /global: 4 checks, 1 ok, 1 challenged, 2 failed, 1 without data, 1 incident\(s\), 45 min/);
   assert.match(text, /of 3 bad checks, 2 had a listed address/);
   assert.match(text, /ES Movistar\s+25\.0%\s+1\/2\/4, 1 challenged, 1 without probe/);
 });
@@ -218,4 +220,61 @@ test('a challenge incident that becomes an outage is announced again, once', () 
   assert.equal(state.event, 'opened');
   assert.match(state.message, /partial:spain 4\/5/);
   assert.equal(advance(state.open, e(45, 'partial:spain 4/5 (unreachable)')).event, undefined);
+});
+
+test('a flapping partial outage alerts once', () => {
+  const e = (min, verdict) => ({ at: at(min), verdict, host: 'h', source: 'global' });
+  const down = 'partial:spain 1/5 (bad-content)';
+  let open;
+  const events = [down, down, 'ok', down, 'ok', down, down, 'ok', 'ok'].map((verdict, i) => {
+    const state = advance(open, e(i * 15, verdict));
+    open = state.open;
+    return state.event;
+  }).filter(Boolean);
+  assert.deepEqual(events, ['opened', 'recovered']);
+});
+
+test('automatic runs released together after a delay measure only once', async () => {
+  const dir = tmp();
+  await record({ source: 'global', host: 'h', verdict: 'ok', results: [] }, dir);
+  for (let i = 0; i < 3; i++) {
+    assert.match((await cli({ MONITOR_DIR: dir, MONITOR_MIN_INTERVAL_MIN: '10' }, 'global')).out, /skipped/);
+  }
+  assert.equal(history(dir).length, 1);
+});
+
+test('a probe that cannot reach an unrelated site either is not an outage', () => {
+  const probe = (asn) => ({ country: 'ES', asn, city: 'Madrid' });
+  const results = [3352, 12479].map((asn) => ({ ...probe(asn), family: 4, category: 'unreachable' }));
+  const kept = discardBrokenProbes(results, [
+    { probe: probe(3352), result: { status: 'failed' } },
+    { probe: probe(12479), result: { status: 'finished' } },
+  ]);
+  assert.deepEqual(kept.map((r) => r.category), ['no-probe', 'unreachable']);
+});
+
+test('Globalping faults are never read as the site being down', async (t) => {
+  const probe = { country: 'ES', asn: 3352, city: 'Madrid' };
+  for (const result of [{ status: 'in-progress' }, { status: 'failed', rawOutput: 'connect ENETUNREACH 1.2.3.4:443 - Local (0.0.0.0:0)' }, { status: 'offline' }]) {
+    assert.equal(toResults([{ probe, result }], 4, CHECKS[0])[0].category, 'no-probe', result.status);
+  }
+  t.mock.method(globalThis, 'fetch', async () => new Response('', { status: 503 }));
+  await assert.rejects(globalping(4, CHECKS[0]), /HTTP 503/);
+});
+
+test('the control check reuses the probes and runs only when something looks down', async (t) => {
+  t.mock.method(globalThis, 'setTimeout', (fn) => queueMicrotask(fn));
+  const probe = { country: 'ES', asn: 3352, city: 'Madrid', network: 'x' };
+  const posts = [];
+  t.mock.method(globalThis, 'fetch', async (url, init = {}) => {
+    if (init.method === 'POST') {
+      posts.push(JSON.parse(init.body));
+      return Response.json({ id: `m${posts.length}` }, { status: 202 });
+    }
+    return Response.json({ status: 'finished', results: [{ probe, result: { status: 'failed', rawOutput: 'Request timed out' } }] });
+  });
+  const results = await globalping(4, CHECKS[0]);
+  assert.equal(posts.length, 2);
+  assert.equal(posts[1].locations, 'm1');
+  assert.ok(results.every((r) => r.category === 'no-probe'));
 });

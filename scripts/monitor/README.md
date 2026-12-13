@@ -23,17 +23,36 @@ than 10 minutes ago; manual runs always measure.
 | up | `ok` | green |
 | outage | `partial:…`, `down:…` | fails when the incident opens: **Availability incident** |
 | challenge | `challenged:…` | from Spain, fails when the incident opens: **Challenge incident** |
-| no measurement | `no-data`, `no-probes`, `no-quota` | retried once, then **always fails: No measurement** |
+| no measurement | `no-data`, `no-probes`, `no-quota` | retried once; warning; fails once on the second run in a row: **Monitor problem, not an outage** |
 | partial measurement | `incomplete:…` | green with a warning |
 
-A script crash fails the run too.
+A script crash fails every run until it is fixed.
+
+Alerts are sent once per episode. An incident closes after two healthy checks in
+a row, so partial outages do not reopen it. When a probe cannot reach the site,
+the same probe is asked for an unrelated site: if that fails too, the probe is
+ignored (7 extra tests, only in that case).
+
+### Free limits and secrets
+
+| Service | Free limit | Use |
+|---|---|---|
+| GitHub Actions | standard runners are free for public repositories | one run per 15 min |
+| Cloudflare Workers | 100,000 requests/day, 5 Cron Triggers per account, 10 ms CPU | 96 ticks/day, 1 trigger |
+| Globalping | 250 tests/hour per IP, 500 with a free account token | 112/hour, about 140 during a block |
+| healthchecks.io | 20 checks | 1 |
+
+- The GitHub token can also cancel runs, delete logs and disable workflows of this
+  repository, but cannot change code. Limit it to this repository and give it an
+  expiry date. The Worker has no public URL and never logs the token.
+- Run history and reports are artifacts of a public repository: keep secrets out.
 
 ### Alerts for runs that never happen
 
 A failed run cannot report that nothing ran. Set the repository secret
 `HEARTBEAT_URL` to a check in an external dead man's switch (for example the
 free plan of healthchecks.io: period 15 min, grace 45 min). Every live run of
-`pokepedia.app` pings it, or `<url>/fail` when nothing could be measured. Without
+`pokepedia.app` pings it, or `<url>/fail` from the second blind run in a row. Without
 the secret the run only warns. The report also shows gaps between measurements.
 
 ### Deploying the scheduler

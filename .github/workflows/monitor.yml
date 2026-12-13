@@ -153,13 +153,19 @@ jobs:
         env:
           HEARTBEAT_URL: ${{ secrets.HEARTBEAT_URL }}
           MEASURED: ${{ steps.check.outputs.measured }}
+          BLIND_STREAK: ${{ steps.check.outputs.blind_streak }}
         run: |
           if [ -z "$HEARTBEAT_URL" ]; then
             echo "::warning title=Monitor::HEARTBEAT_URL not set: nobody is told if runs stop"
             exit 0
           fi
+          # One blind run can be a passing API fault: say nothing, the grace
+          # period covers it. From the second on, or after a crash, report it.
           suffix=""
-          [ "$MEASURED" = true ] || suffix="/fail"
+          if [ "$MEASURED" != true ]; then
+            [ "${BLIND_STREAK:-2}" -ge 2 ] || exit 0
+            suffix="/fail"
+          fi
           curl -fsS -m 10 --retry 3 -o /dev/null "$HEARTBEAT_URL$suffix" || echo "::warning title=Monitor::heartbeat not delivered"
 
       - name: Availability incident
@@ -185,13 +191,21 @@ jobs:
         run: |
           echo "::warning title=Partial measurement::$MONITOR_HOST: $VERDICT"
 
-      # Never green: without data nobody knows whether the site works.
       - name: No measurement
         if: steps.check.outputs.measured == 'false'
         env:
           VERDICT: ${{ steps.check.outputs.verdict }}
         run: |
-          echo "::error title=No measurement::$MONITOR_HOST: nothing could be measured ($VERDICT)"
+          echo "::warning title=NOT MEASURED (not an outage)::$MONITOR_HOST: $VERDICT"
+          echo "**NOT MEASURED** ($VERDICT): this run says nothing about the site." >> "$GITHUB_STEP_SUMMARY"
+
+      # Once per blind streak, so one Globalping fault does not flood the inbox.
+      - name: Monitor cannot measure
+        if: steps.check.outputs.blind == 'opened'
+        env:
+          VERDICT: ${{ steps.check.outputs.verdict }}
+        run: |
+          echo "::error title=Monitor problem, not an outage::$MONITOR_HOST: two runs without data ($VERDICT)"
           exit 1
 
   # End-to-end test of both failure paths, with its own throwaway history.
@@ -227,10 +241,10 @@ jobs:
         run: |
           echo "::error title=Availability incident (TEST)::simulated outage, the site is not affected"
           exit 1
-      - name: No measurement (simulated)
-        if: steps.check.outputs.measured == 'false'
+      - name: Monitor cannot measure (simulated)
+        if: steps.check.outputs.blind == 'opened'
         run: |
-          echo "::error title=No measurement (TEST)::simulated: the monitor cannot measure"
+          echo "::error title=Monitor problem (TEST)::simulated: the monitor cannot measure"
           exit 1
       - name: The simulation must have failed above
         run: |
