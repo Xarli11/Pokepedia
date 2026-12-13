@@ -7,8 +7,15 @@ Prioritario:
 - [ ] Coordinar las descargas simultáneas con caché vacía (*cache
   stampede*). Vigilar 429, 503, latencia p95 y memoria; no compartir nunca
   promesas pendientes entre peticiones.
-- [ ] Comparar alternativas de publicación en un subdominio experimental y
-  decidir infraestructura.
+- [x] Dominio raíz en DNS only (2026-12-13): accesible desde las cinco
+  operadoras monitorizadas durante un bloqueo activo, sin migrar de proveedor
+  ni añadir coste; canonicals, hreflang, sitemap y redirecciones sin cambios.
+- [ ] Redirigir `www` desde la aplicación (PR #26) y pasar su registro a DNS
+  only.
+- [ ] Monitor fiable: disparador externo, estados separados y alerta si no se
+  ejecuta (PR #27, sin desplegar).
+- [ ] Vigilar el dominio raíz durante dos fines de semana con jornada antes de
+  dar por cerrada la incidencia.
 - [ ] Confirmar en Search Console y Bing Webmaster Tools que las reglas de
   seguridad de la zona no afectan al rastreo.
 
