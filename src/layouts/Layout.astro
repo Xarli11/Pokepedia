@@ -3,6 +3,7 @@ import '../styles/global.css';
 import { ClientRouter } from 'astro:transitions';
 import { uiTranslations, typeColors } from '../utils/pokemon';
 import catalogManifest from '../data/generated/manifest.json';
+import { DEFAULT_PRESENTATION, PRESENTATION_KEY, PRESENTATIONS } from '../visual/preferences';
 import { DEFAULT_DESCRIPTION, SITE_URL, buildPageTitle, canonicalUrl, localeAlternates, localizedPath, pagePath } from '../utils/seo';
 
 interface Props {
@@ -99,6 +100,12 @@ if (Astro.locals.cacheControl) {
             })();
         </script>
         
+        {/* Pokémon page presentation: set before the first paint (also on client
+            navigation), so a stored choice never flashes the default chamber. */}
+        <script is:inline define:vars={{ key: PRESENTATION_KEY, allowed: PRESENTATIONS, fallback: DEFAULT_PRESENTATION }}>
+            (()=>{const apply=(d)=>{let v;try{v=localStorage.getItem(key)}catch{}d.documentElement.setAttribute('data-presentation',allowed.includes(v)?v:fallback)};apply(document);document.addEventListener('astro:before-swap',(e)=>apply(e.newDocument))})();
+        </script>
+
         <!-- Google tag (gtag.js) -->
         <script is:inline async src="https://www.googletagmanager.com/gtag/js?id=G-J7Z6HJMYWD"></script>
         <script is:inline>

@@ -6,6 +6,9 @@ import SmogonTier from '../../../components/SmogonTier.astro';
 import ReportDataIssue from '../../../components/ReportDataIssue.astro';
 import Breadcrumbs from '../../../components/Breadcrumbs.astro';
 import TypeMatchups from '../../../components/TypeMatchups.astro';
+import ElementalChamber from '../../../components/visual/ElementalChamber.astro';
+import PresentationSelect from '../../../components/visual/PresentationSelect.astro';
+import { effectTypes } from '../../../visual/types';
 import { getPokemonByName, getLocalizedName, getEvolutionChain, getAbilityDetail, getAllAbilities, getPokemonDetailByUrl, getPokemonSummaryByUrl, getSpeciesNamesById, idFromResourceUrl, GENERATION_ROMAN, type PokemonDetail } from '../../../services/pokeapi';
 import { getShowdownPokemon } from '../../../services/smogon';
 import { buildAbilityIndex, abilitySlugOrNull, type AbilityIndex } from '../../../utils/abilitySlug';
@@ -239,6 +242,8 @@ const hexToRgba = (hex: string, alpha: number): string => {
 const typeColorBg = hexToRgba(typeColor, 0.08);
 const typeColorFill = hexToRgba(typeColor, 0.2);
 const typeColorBorder = hexToRgba(typeColor, 0.35);
+// Decorative only: what the artwork card's effects draw (see docs/architecture/visual-experience.md).
+const visualTypes = effectTypes(detail.types.map((ty: any) => ty.type.name));
 
 const getStatBarColor = (baseStat: number): string => {
     if (baseStat < 70) return '#f87171';
@@ -360,13 +365,15 @@ const breadcrumbItems = [
 
         <div class="grid grid-cols-1 md:grid-cols-12 gap-12">
             <div class="md:col-span-5 flex flex-col items-center">
-                <div class="relative w-full aspect-square bg-white dark:bg-slate-900 rounded-[3rem] shadow-xl overflow-hidden flex items-center justify-center p-12 mb-8" style={`border: 2px solid ${typeColorBorder}`}>
+                <div class="relative w-full aspect-square bg-white dark:bg-slate-900 rounded-[3rem] shadow-xl overflow-hidden flex items-center justify-center p-12 mb-3" style={`border: 2px solid ${typeColorBorder}`} data-visual-frame data-types={visualTypes.join(',')}>
+                    <ElementalChamber types={visualTypes} />
                     <img id="pokemon-image" src={officialArtwork} data-default={officialArtwork} data-shiny={officialArtworkShiny} alt={localizedName} class="relative z-10 w-full h-full object-contain drop-shadow-2xl transition-all duration-500" />
                     <span class="absolute top-8 right-8 z-10 text-2xl font-black text-slate-200 dark:text-slate-800">{formatPokemonNumber(pokemonId)}</span>
                     <button id="shiny-toggle" class="absolute bottom-6 right-6 z-10 p-3 bg-white dark:bg-slate-800 rounded-2xl shadow-lg border border-slate-100 text-slate-400 hover:text-amber-500 transition-all"><svg class="w-6 h-6" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polygon points="12 2 15.09 8.26 22 9.27 17 14.14 18.18 21.02 12 17.77 5.82 21.02 7 14.14 2 9.27 8.91 8.26 12 2"></polygon></svg></button>
                     <!-- Ambient type glow — last in DOM, no z-index → behind z-10 siblings -->
                     <div class="absolute inset-0 pointer-events-none" style={`background: radial-gradient(ellipse at 50% 65%, ${typeColorBg} 0%, transparent 70%)`} aria-hidden="true"></div>
                 </div>
+                <PresentationSelect lang={lang as string} />
                 <div class="w-full bg-white dark:bg-slate-900 rounded-3xl p-8 border border-slate-100 dark:border-slate-800 shadow-sm">
                     <h3 class="text-sm font-bold text-slate-400 uppercase tracking-widest mb-6">{t.basic_info}</h3>
                     <div class="grid grid-cols-2 gap-6">
