@@ -3,6 +3,8 @@ import '../styles/global.css';
 import { ClientRouter } from 'astro:transitions';
 import { uiTranslations, typeColors } from '../utils/pokemon';
 import catalogManifest from '../data/generated/manifest.json';
+import { DISCOVERY_COPY, toLang } from '../visual/copy';
+import { DEFAULT_PRESENTATION, PRESENTATION_KEY, PRESENTATIONS } from '../visual/preferences';
 import { DEFAULT_DESCRIPTION, SITE_URL, buildPageTitle, canonicalUrl, localeAlternates, localizedPath, pagePath } from '../utils/seo';
 
 interface Props {
@@ -98,7 +100,13 @@ if (Astro.locals.cacheControl) {
                 });
             })();
         </script>
-        
+
+        {/* Pokémon page presentation: set before the first paint (also on client
+            navigation), so a stored choice never flashes the default chamber. */}
+        <script is:inline define:vars={{ key: PRESENTATION_KEY, allowed: PRESENTATIONS, fallback: DEFAULT_PRESENTATION }}>
+            (()=>{const apply=(d)=>{let v;try{v=localStorage.getItem(key)}catch{}d.documentElement.setAttribute('data-presentation',allowed.includes(v)?v:fallback)};apply(document);document.addEventListener('astro:before-swap',(e)=>apply(e.newDocument))})();
+        </script>
+
         <!-- Google tag (gtag.js) -->
         <script is:inline async src="https://www.googletagmanager.com/gtag/js?id=G-J7Z6HJMYWD"></script>
         <script is:inline>
@@ -374,6 +382,15 @@ if (Astro.locals.cacheControl) {
                         </div>
                     </div>
                 </div>
+                {/* Mobile door to the random discovery: the header has no room for the dice. */}
+                <div class="md:hidden px-6 py-3 border-b border-slate-100 dark:border-slate-800">
+                    <button type="button" id="discover-mobile-btn" class="w-full flex items-center justify-center gap-3 min-h-11 px-4 py-2 rounded-2xl bg-slate-100 dark:bg-slate-800 text-[10px] font-black uppercase tracking-widest text-slate-600 dark:text-slate-300 hover:bg-emerald-500 hover:text-white transition-all">
+                        <svg class="w-4 h-4 shrink-0" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                            <path d="M3 3h18v18H3zM8 8h0m8 0h0m-4 4h0m-4 4h0m8 0h0"/>
+                        </svg>
+                        {DISCOVERY_COPY[toLang(lang)].searchAction}
+                    </button>
+                </div>
                 <div id="global-search-results" class="max-h-[500px] overflow-y-auto divide-y divide-slate-50 dark:divide-slate-800/50">
                     <!-- JS Results -->
                 </div>
@@ -496,7 +513,8 @@ if (Astro.locals.cacheControl) {
 
     <div id="layout-data" data-lang={lang} data-search-version={catalogManifest.files[`search-index.${lang === 'en' ? 'en' : 'es'}.json` as keyof typeof catalogManifest.files]} data-type-colors={JSON.stringify(typeColors)} class="hidden"></div>
     <script>
-        import { canonicalPokemonSlug, localizedPath, pagePath } from '../utils/seo';
+        import { localizedPath } from '../utils/seo';
+        import type { RandomPokemonData } from '../visual/random';
         import { trackEvent } from '../utils/analytics';
         import { fetchPokeApiJson, POKEAPI_BASE } from '../utils/pokeapiClient';
         import { buildEntityRow, loadSearchIndex, runSearch, type RowContext } from '../utils/searchUi';
@@ -549,17 +567,29 @@ if (Astro.locals.cacheControl) {
             trackEvent('favorite_toggle', { entity_type: 'pokemon', entity_slug: pokemonName, target: action });
         };
 
+        // The dice and its mobile twin open the discovery dialog. It is a separate
+        // chunk; if that can't load, the dice still jumps straight to a Pokémon.
+        async function discoverPokemon(lang: string, opener: HTMLElement | null) {
+            const searchVersion = document.getElementById('layout-data')?.dataset.searchVersion || '';
+            try {
+                const { openDiscovery } = await import('../visual/discovery/dialog');
+                openDiscovery({ lang, searchVersion, opener });
+            } catch {
+                const { randomDexId, toDiscovery } = await import('../visual/random');
+                const data = await fetchPokeApiJson<RandomPokemonData>(`${POKEAPI_BASE}/pokemon/${randomDexId()}`);
+                window.location.href = toDiscovery(lang, data, null).href;
+            }
+        }
+
         function initRandom(lang: string) {
             const btn = document.querySelector<HTMLButtonElement>('#random-pokemon-btn');
             if (!btn) return;
             btn.onclick = async () => {
                 btn.disabled = true;
                 btn.classList.add('animate-pulse', 'opacity-50');
-                const randomId = Math.floor(Math.random() * 1025) + 1;
                 try {
-                    const data = await fetchPokeApiJson<{ name: string; is_default?: boolean; species?: { name?: string } }>(`${POKEAPI_BASE}/pokemon/${randomId}`);
-                    window.location.href = pagePath(lang, 'pokemon', canonicalPokemonSlug(data));
-                } catch (e) {
+                    await discoverPokemon(lang, btn);
+                } catch { /* offline: the button becomes usable again */ } finally {
                     btn.disabled = false;
                     btn.classList.remove('animate-pulse', 'opacity-50');
                 }
@@ -682,6 +712,11 @@ if (Astro.locals.cacheControl) {
             }
 
             trigger.onclick = () => toggleModal(true);
+            const discover = document.getElementById('discover-mobile-btn');
+            if (discover) discover.onclick = () => {
+                toggleModal(false);
+                discoverPokemon(lang, trigger).catch(() => {});
+            };
             if (overlay) overlay.onclick = () => toggleModal(false);
 
             // B8: focus trap — keep Tab inside modal
@@ -701,6 +736,7 @@ if (Astro.locals.cacheControl) {
             }, { signal });
 
             document.addEventListener('keydown', (e) => {
+                if (document.querySelector('dialog[open]')) return; // a modal dialog owns the keyboard
                 if (e.key === '/' && document.activeElement !== inputEl && document.activeElement?.tagName !== 'INPUT') {
                     e.preventDefault();
                     toggleModal(true);

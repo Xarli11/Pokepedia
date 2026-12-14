@@ -6,6 +6,15 @@ All notable changes to Pokepedia are documented in this file.
 
 ### Added
 
+- Animated random-Pokémon discovery: the dice opens a dialog that materializes
+  the drawn Pokémon with its name, number and types, instead of jumping to it.
+  On phones it is reached from the search dialog.
+- Five presentations for the Pokémon page artwork, chosen with a selector and
+  remembered in the browser: the elemental chamber (new default, CSS/SVG),
+  original, and three optional Three.js scenes loaded only when selected.
+- Animated, type-coloured connections in the evolution chain.
+- Dependency: `three`. Details: `docs/architecture/visual-experience.md`.
+
 - F6 Experiment 1 (pilot, 30 treatment species only): server-rendered
   "weaknesses and resistances" block on the Pokémon page, computed from a
   static modern (Gen VI+) type chart, plus matching title and description.

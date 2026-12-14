@@ -1,0 +1,70 @@
+---
+// Default Pokémon page presentation: server-rendered, decorative, no JavaScript needed.
+import { chamberMarkup } from '../../visual/simpleChamber';
+import type { TypeId } from '../../visual/types';
+import { typeColors } from '../../utils/pokemon';
+
+interface Props {
+    types: TypeId[];
+}
+
+const { types } = Astro.props;
+---
+
+<div class="visual-layer visual-chamber" aria-hidden="true" set:html={chamberMarkup(types, typeColors)} />
+
+<style is:global>
+    .visual-layer { position: absolute; inset: 0; z-index: 0; overflow: hidden; border-radius: inherit; pointer-events: none; }
+    .visual-layer canvas { display: block; width: 100%; height: 100%; opacity: 0; transition: opacity .6s ease; }
+    .visual-layer canvas.visual-on { opacity: var(--visual-presence, 1); }
+    .visual-portal canvas { -webkit-mask-image: radial-gradient(closest-side, #000 68%, transparent 100%); mask-image: radial-gradient(closest-side, #000 68%, transparent 100%); }
+
+    /* The chamber steps aside for another choice, and comes back if that choice fails. */
+    html[data-presentation]:not([data-presentation='elemental']) .visual-chamber { display: none; }
+    html[data-presentation] [data-visual-frame][data-fallback] .visual-chamber { display: block; }
+
+    .visual-chamber { container-type: size; }
+    .visual-chamber > svg { position: absolute; inset: 0; width: 100%; height: 100%; }
+    .visual-chamber > i { position: absolute; left: 17%; top: 80%; width: 66%; height: 9%; border: 1px solid var(--c); border-radius: 50%; opacity: .5; animation: visual-scan 7s ease-in-out infinite alternate; }
+    .visual-chamber span { position: absolute; display: block; aspect-ratio: 1; color: var(--c); opacity: var(--o); }
+    .visual-chamber span svg { display: block; width: 100%; height: 100%; }
+    html:not(.dark) .visual-chamber span { color: color-mix(in srgb, var(--c) 78%, #0f172a); }
+    .visual-chamber .m-embers, .visual-chamber .m-motes, .visual-chamber .m-swarm, .visual-chamber .m-bubbles, .visual-chamber .m-leaves, .visual-chamber .m-sparkles { opacity: 0; animation: visual-rise 7s linear infinite; }
+    .visual-chamber .m-embers { background: radial-gradient(closest-side, #fde68a, currentColor 55%, transparent); }
+    .visual-chamber .m-motes, .visual-chamber .m-swarm { background: radial-gradient(closest-side, currentColor 50%, transparent); }
+    .visual-chamber .m-swarm { animation-name: visual-buzz; animation-duration: 5s; }
+    .visual-chamber .m-bubbles { border: 1.5px solid currentColor; border-radius: 50%; }
+    .visual-chamber .m-leaves { aspect-ratio: 1.5; background: currentColor; border-radius: 0 100%; animation-name: visual-leaf; }
+    .visual-chamber .m-sparkles { background: currentColor; clip-path: polygon(50% 0, 61% 39%, 100% 50%, 61% 61%, 50% 100%, 39% 61%, 0 50%, 39% 39%); }
+    .visual-chamber .m-crystals { background: currentColor; clip-path: polygon(50% 0, 80% 50%, 50% 100%, 20% 50%); animation: visual-bob 6s ease-in-out infinite; }
+    .visual-chamber .m-rocks { background: currentColor; clip-path: polygon(20% 8%, 72% 0, 100% 45%, 80% 96%, 28% 100%, 0 55%); animation: visual-bob 7s ease-in-out infinite; }
+    .visual-chamber .m-plates { background: currentColor; clip-path: polygon(25% 7%, 75% 7%, 100% 50%, 75% 93%, 25% 93%, 0 50%); animation: visual-bob 8s ease-in-out infinite; }
+    .visual-chamber .m-arcs { aspect-ratio: 2/3; opacity: 0; animation: visual-arc 3.4s linear infinite; }
+    .visual-chamber .m-currents, .visual-chamber .m-helix { aspect-ratio: 5/1; border: 2px solid transparent; border-bottom-color: currentColor; border-radius: 50%; opacity: 0; animation: visual-lift 6.6s ease-in-out infinite; }
+    .visual-chamber .m-helix { border-width: 3px; border-left-color: currentColor; animation-duration: 5.1s; }
+    .visual-chamber .m-orbits { aspect-ratio: 3.4/1; border: 1.5px solid currentColor; border-radius: 50%; animation: visual-orbit 7s ease-in-out infinite alternate; }
+    .visual-chamber .m-orbits + .m-orbits { animation-direction: alternate-reverse; transform: rotate(12deg); }
+    .visual-chamber .m-ripples, .visual-chamber .m-pulses { aspect-ratio: 6/1; border: 1.5px solid currentColor; border-radius: 50%; opacity: 0; animation: visual-ripple 4.5s ease-out infinite; }
+    .visual-chamber .m-pulses { border-width: 3px; animation: visual-pulse 2.6s ease-out infinite; }
+    .visual-chamber .m-mist { aspect-ratio: 2.2; background: radial-gradient(closest-side, color-mix(in srgb, currentColor 45%, transparent), transparent); animation: visual-drift 9s ease-in-out infinite alternate; }
+    html:not(.dark) .visual-chamber .m-mist { background: radial-gradient(closest-side, color-mix(in srgb, var(--c) 30%, transparent), transparent); }
+    .visual-chamber.visual-off * { animation-play-state: paused !important; }
+
+    @keyframes visual-scan { from { transform: translateY(0); } to { transform: translateY(-640%); } }
+    @keyframes visual-rise { 0% { opacity: 0; transform: translateY(0); } 20%, 65% { opacity: var(--o); } 100% { opacity: 0; transform: translateY(-55cqh); } }
+    @keyframes visual-leaf { 0% { opacity: 0; transform: translateY(0) rotate(-30deg); } 20%, 65% { opacity: var(--o); } 100% { opacity: 0; transform: translate(5cqw, -48cqh) rotate(80deg); } }
+    @keyframes visual-buzz { 0%, 100% { opacity: 0; transform: translate(0, 0); } 25% { opacity: var(--o); transform: translate(4cqw, -12cqh); } 50% { transform: translate(-3cqw, -22cqh); } 75% { opacity: var(--o); transform: translate(3cqw, -32cqh); } }
+    @keyframes visual-bob { 0%, 100% { transform: translateY(0) rotate(0); } 50% { transform: translateY(-3cqh) rotate(25deg); } }
+    @keyframes visual-arc { 0%, 8% { opacity: var(--o); } 10% { opacity: .15; } 13% { opacity: var(--o); } 32%, 100% { opacity: 0; } }
+    @keyframes visual-lift { 0% { opacity: 0; transform: translateY(14cqh); } 30%, 60% { opacity: var(--o); } 100% { opacity: 0; transform: translateY(-22cqh); } }
+    @keyframes visual-orbit { from { opacity: .25; transform: rotate(-16deg); } to { opacity: .75; transform: rotate(-6deg); } }
+    @keyframes visual-ripple { 0% { opacity: var(--o); transform: scale(.45); } 100% { opacity: 0; transform: scale(1.12); } }
+    @keyframes visual-pulse { 0% { opacity: var(--o); transform: translateY(0) scale(.5); } 70%, 100% { opacity: 0; transform: translateY(-12cqh) scale(1.1); } }
+    @keyframes visual-drift { from { transform: translateX(-5cqw); } to { transform: translateX(6cqw); } }
+
+    @media (prefers-reduced-motion: reduce) {
+        .visual-chamber * { animation: none !important; }
+        .visual-chamber .m-embers, .visual-chamber .m-motes, .visual-chamber .m-swarm, .visual-chamber .m-bubbles, .visual-chamber .m-leaves, .visual-chamber .m-sparkles,
+        .visual-chamber .m-arcs, .visual-chamber .m-currents, .visual-chamber .m-helix, .visual-chamber .m-ripples { opacity: var(--o); }
+    }
+</style>
