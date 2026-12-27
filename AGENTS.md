@@ -36,6 +36,6 @@ Fuera de alcance: calculadora de efectividades (PokeTypes), Team Builder (PokeSt
 - Commits locales: solo si los autoriza la tarea. Si no, da los comandos listos para ejecutar, con el mensaje incluido.
 
 ## Dónde está cada cosa
-- Tareas: `TODO.md` (provisional). Lee «Disponibilidad y rendimiento», «En Progreso» y «Pendientes»; el resto es historial.
+- Tareas: Linear, equipo Engineering (ENG), proyecto «Pokepedia». `TODO.md` conserva el historial y lo aplazado: no añadas tareas ahí.
 - Historial técnico: `BITACORA.md`. Añade una entrada solo por hito o decisión.
 - Arquitectura: `docs/architecture/`. Auditorías: `docs/audits/`. Experimentos: `docs/experiments/`.
