@@ -1,5 +1,6 @@
 ---
-import { formatName, evolutionTranslations, uiTranslations, typeTranslations } from '../utils/pokemon';
+import { formatName, evolutionTranslations, uiTranslations, typeTranslations, typeColors } from '../utils/pokemon';
+import { getCachedSmogonDataBatch } from '../services/smogon';
 import { getLocalizedName, fetchPokeApiCached } from '../services/pokeapi';
 import { pagePath } from '../utils/seo';
 
@@ -9,9 +10,13 @@ interface Props {
     isRoot?: boolean;
     /** Created by the root node and handed down; never pass it from outside. */
     lookups?: Map<string, Promise<any>>;
+    /** Species name of the pre-evolution; set by the parent node. */
+    parent?: string;
+    /** Connection colour per species; computed by the root node. */
+    colors?: Record<string, string>;
 }
 
-const { chain, lang = 'es', isRoot = true, lookups = new Map<string, Promise<any>>() } = Astro.props;
+const { chain, lang = 'es', isRoot = true, lookups = new Map<string, Promise<any>>(), parent, colors: inherited } = Astro.props;
 
 const t = uiTranslations[lang] || uiTranslations.es;
 const et = evolutionTranslations[lang] || evolutionTranslations.es;
@@ -81,6 +86,15 @@ async function getEvolutionRequirement(details: any) {
     };
 }
 
+// Connections take the colour of the evolved species' first type. It comes from
+// the Showdown dataset this page has already loaded: cache only, never a request.
+const speciesIn = (n: any): string[] => [n.species.name, ...(n.evolves_to || []).flatMap(speciesIn)];
+let colors: Record<string, string> = inherited ?? {};
+if (isRoot && isValid) {
+    const batch = await getCachedSmogonDataBatch(speciesIn(node)).catch(() => null);
+    colors = Object.fromEntries(Object.entries(batch ?? {}).map(([name, data]) => [name, typeColors[data.types?.[0] ?? '']]));
+}
+
 let speciesId = "0";
 let pokemonImage = "";
 let evolutionsWithDetails: any[] = [];
@@ -99,13 +113,13 @@ if (isValid) {
 ---
 
 {isValid && (
-    <div class={`flex flex-col items-center ${isRoot ? 'mt-12 bg-white dark:bg-slate-900 rounded-[2rem] sm:rounded-[3rem] border border-slate-100 dark:border-slate-800 shadow-xl p-5 sm:p-8 md:p-12' : ''}`}>
+    <div data-evo-root={isRoot ? '' : undefined} class={`flex flex-col items-center ${isRoot ? 'mt-12 bg-white dark:bg-slate-900 rounded-[2rem] sm:rounded-[3rem] border border-slate-100 dark:border-slate-800 shadow-xl p-5 sm:p-8 md:p-12' : ''}`}>
         {isRoot && <h3 class="text-sm font-bold text-slate-400 dark:text-slate-500 uppercase tracking-[0.2em] mb-12">{t.evolution_chain}</h3>}
 
         <div class="flex flex-col lg:flex-row items-center lg:items-start gap-8 lg:gap-12">
             <div class="flex flex-col items-center group">
                 <a href={pagePath(lang, 'pokemon', node.species.name)} class="flex flex-col items-center text-center">
-                    <div class="relative w-28 h-28 md:w-36 md:h-36 bg-slate-50 dark:bg-slate-800 rounded-full flex items-center justify-center p-6 group-hover:bg-emerald-50 dark:group-hover:bg-emerald-900/20 transition-all border border-transparent group-hover:border-emerald-100 dark:group-hover:border-emerald-800 shadow-inner">
+                    <div data-evo-node={node.species.name} data-evo-parent={parent} data-evo-color={colors[node.species.name]} class="relative w-28 h-28 md:w-36 md:h-36 bg-slate-50 dark:bg-slate-800 rounded-full flex items-center justify-center p-6 group-hover:bg-emerald-50 dark:group-hover:bg-emerald-900/20 transition-all border border-transparent group-hover:border-emerald-100 dark:group-hover:border-emerald-800 shadow-inner">
                         <img src={pokemonImage} alt={node.species.name} class="w-full h-full object-contain drop-shadow-md group-hover:scale-110 transition-transform duration-500" />
                     </div>
                     <span class="mt-4 text-base font-black text-slate-800 dark:text-white capitalize group-hover:text-emerald-600 dark:group-hover:text-emerald-400 transition-colors">
@@ -143,7 +157,7 @@ if (isValid) {
                                     <svg class="w-6 h-6" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M9 5l7 7-7 7"></path></svg>
                                 </div>
                             </div>
-                            <Astro.self chain={evo.node} lang={lang} isRoot={false} lookups={lookups} />
+                            <Astro.self chain={evo.node} lang={lang} isRoot={false} lookups={lookups} parent={node.species.name} colors={colors} />
                         </div>
                     ))}
                 </div>
@@ -151,3 +165,19 @@ if (isValid) {
         </div>
     </div>
 )}
+
+<style is:global>
+    /* Added by visual/evolution.ts over the server-rendered chain. */
+    .visual-chain { position: relative; }
+    .visual-chain > .visual-links { position: absolute; inset: 0; width: 100%; height: 100%; pointer-events: none; overflow: visible; z-index: 0; }
+    .visual-chain > div { position: relative; z-index: 1; }
+    .visual-links path { fill: none; stroke-width: 2; stroke-linecap: round; transition: opacity .2s, stroke-width .2s; }
+    .visual-links path.visual-flow { stroke-dasharray: 2 14; stroke-width: 3; animation: visual-flow 2.4s linear infinite; }
+    .visual-links.visual-off path { animation-play-state: paused; }
+    .visual-links .visual-dim { opacity: .15; }
+    .visual-chain .visual-node { transition: box-shadow .3s, opacity .3s, transform .3s; box-shadow: 0 14px 24px -14px color-mix(in srgb, var(--t1, #10b981) 70%, transparent), inset 0 2px 4px rgb(0 0 0 / .06); }
+    .visual-chain a:hover .visual-node, .visual-chain a:focus-visible .visual-node { transform: translateY(-4px); }
+    .visual-chain .visual-faded { opacity: .35; }
+    @keyframes visual-flow { to { stroke-dashoffset: -32; } }
+    @media (prefers-reduced-motion: reduce) { .visual-links path.visual-flow { display: none; } }
+</style>
