@@ -1,31 +1,37 @@
 # TODO - Pokepedia
 
+Las tareas activas están en Linear. Aquí quedan su contexto, el historial y lo
+aplazado con sus motivos; no añadas tareas. Conciliado el 2026-12-28.
+
+- `ENG-n`: tarea activa. Su estado y sus criterios están solo en la issue.
+- **Aplazada**: decisión tomada, con el motivo escrito. No tiene issue.
+
 ## Disponibilidad y rendimiento
 
 Prioritario:
 
-- [ ] Coordinar las descargas simultáneas con caché vacía (*cache
+- `ENG-3` · Coordinar las descargas simultáneas con caché vacía (*cache
   stampede*). Vigilar 429, 503, latencia p95 y memoria; no compartir nunca
   promesas pendientes entre peticiones.
 - [x] Dominio raíz en DNS only (2026-12-13): accesible desde las cinco
   operadoras monitorizadas durante un bloqueo activo, sin migrar de proveedor
   ni añadir coste; canonicals, hreflang, sitemap y redirecciones sin cambios.
 - [x] Redirigir `www` desde la aplicación (PR #26, desplegado).
-- [ ] Pasar el registro de `www` a DNS only y verificar.
-- [ ] Monitor fiable: disparador externo, estados separados y alerta si no se
+- `ENG-4` · Pasar el registro de `www` a DNS only y verificar.
+- `ENG-2` · Monitor fiable: disparador externo, estados separados y alerta si no se
   ejecuta (PR #27, sin desplegar).
-- [ ] Vigilar el dominio raíz durante dos fines de semana con jornada antes de
+- `ENG-11` · Vigilar el dominio raíz durante dos fines de semana con jornada antes de
   dar por cerrada la incidencia.
-- [ ] Confirmar en Search Console y Bing Webmaster Tools que las reglas de
+- `ENG-11` · Confirmar en Search Console y Bing Webmaster Tools que las reglas de
   seguridad de la zona no afectan al rastreo.
 
 Después:
 
-- [ ] Reducir las subpeticiones por página en las fichas de habilidad.
-- [ ] Caché negativa de Showdown y plazo máximo por página.
-- [ ] Indicador de carga y tiempo de espera en la navegación cliente.
-- [ ] `/_astro/*` inmutable, `favicon` y barra final en `/api/suggestions/`.
-- [ ] Monitor: actualizar las versiones de las Actions (aviso de Node 20).
+- `ENG-5` · Reducir las subpeticiones por página en las fichas de habilidad.
+- `ENG-5` · Caché negativa de Showdown y plazo máximo por página.
+- `ENG-9` · Indicador de carga y tiempo de espera en la navegación cliente.
+- `ENG-6` · `/_astro/*` inmutable, `favicon` y barra final en `/api/suggestions/`.
+- `ENG-13` · Monitor: actualizar las versiones de las Actions (aviso de Node 20).
 
 ---
 
@@ -38,11 +44,12 @@ Después:
   desplegar (T0). Protocolo, calendario, métricas y criterios:
   `docs/experiments/f6-matchups-pilot.md`. Diseño:
   `docs/audits/f6-experiment-1-design-2026-11-21.md`.
-  - [ ] Revisar y mergear el PR (no antes de decidir T0).
-  - [ ] Confirmar fin del core update en el Search Status Dashboard.
-  - [ ] Registrar fecha real de despliegue (T0) en el documento del experimento.
-  - [ ] Congelar línea base (Search Console 28 d + HTML previo de las 120 URLs).
-  - [ ] Seguimiento semanal (≈ 10 semanas) y decisión en T0 + 70 días.
+  - [x] Revisar y mergear el PR (no antes de decidir T0). PR #22, fusionado en
+    `develop` el 2026-11-21 sin fijar T0; no está en `main` ni desplegado.
+  - `ENG-7` · Confirmar fin del core update en el Search Status Dashboard.
+  - `ENG-7` · Registrar fecha real de despliegue (T0) en el documento del experimento.
+  - `ENG-7` · Congelar línea base (Search Console 28 d + HTML previo de las 120 URLs).
+  - `ENG-12` · Seguimiento semanal (≈ 10 semanas) y decisión en T0 + 70 días.
 
 ---
 
@@ -117,7 +124,7 @@ alcance de Phase 2 por ser producto futuro.
 Investigado en profundidad, **no implementado**, con evidencia concreta —
 no descartado por pereza ni por falta de tiempo:
 
-- [ ] **Encuentros / localizaciones / disponibilidad real por juego**
+- Aplazada · **Encuentros / localizaciones / disponibilidad real por juego**
   (Fase 2F, 2026-09-28): `/pokemon/{id}/encounters` mide entre 6.5 KB y
   ~957 KB por Pokémon (Magikarp) — un dataset offline al estilo
   `learnsets/` costaría un orden de magnitud más que el propio
@@ -134,7 +141,7 @@ no descartado por pereza ni por falta de tiempo:
   aborde de verdad (no se eliminan "de paso"). Ver
   `docs/architecture/pokemon-entity.md` §10. Candidata a una futura fase,
   no numerada todavía.
-- [ ] **Históricos de amistad base / ratio de captura / experiencia base**:
+- Aplazada · **Históricos de amistad base / ratio de captura / experiencia base**:
   re-verificado en vivo 2026-09-28 — son valores planos en
   `pokemon-species`/`pokemon`, sin ningún campo `past_*` equivalente en
   ningún sitio del schema de PokeAPI (a diferencia de EV yield/stats, que
@@ -142,7 +149,7 @@ no descartado por pereza ni por falta de tiempo:
   histórico multi-generación. La ficha sigue mostrando el valor actual
   correctamente, sin inventar ni reconstruir históricos por regla. Ver
   `docs/architecture/pokemon-entity.md` §8.
-- [ ] **Clasificación estructurada de formas (Mega/Gigamax/regional)**:
+- Aplazada · **Clasificación estructurada de formas (Mega/Gigamax/regional)**:
   el dato SÍ existe y es estructurado (`pokemon-form.is_mega`,
   `is_battle_only`, `form_name === 'gmax'`, `form_names` con `es` reales —
   verificado en vivo), pero vive en el recurso `pokemon-form`, no en
@@ -150,7 +157,7 @@ no descartado por pereza ni por falta de tiempo:
   hoy. La etiqueta actual por sufijo del nombre ("(Mega)"/"(Gigamax)")
   cubre razonablemente los casos comunes. Ver
   `docs/architecture/pokemon-entity.md` §9.
-- [ ] **`npm run data:catalogs:check` en CI**: evaluado y descartado por
+- Aplazada · **`npm run data:catalogs:check` en CI**: evaluado y descartado por
   ahora — necesita red hacia PokeAPI (y hacia Showdown, para move-flags)
   en cada ejecución de CI, lo que introduciría fragilidad externa al
   pipeline (un fallo de esa red, no del código, rompería builds). El
@@ -160,13 +167,13 @@ no descartado por pereza ni por falta de tiempo:
   es una reconstrucción y comparación completas (barato: una lista de
   movimientos + un fetch de Showdown), no solo un conteo. Se mantiene como
   comando manual (`npm run data:catalogs:check`).
-- [ ] **Objetos ↔ tipos ↔ generaciones**: la relación Item → Generación SÍ
+- Aplazada · **Objetos ↔ tipos ↔ generaciones**: la relación Item → Generación SÍ
   se materializó (Fase 2F, arriba, vía `game_indices`). Objeto ↔ Tipo no
   tiene un campo estructurado real en PokeAPI (los objetos no tienen
   `type`; la asociación con un tipo, cuando existe — p. ej. Fragmento de
   Fuego — vive solo en el texto del efecto, no en un campo). No se crea
   una relación artificial sin datos que la respalden.
-- [ ] Re-verificar la tabla de revisiones/DLC de Game Context
+- Aplazada · Re-verificar la tabla de revisiones/DLC de Game Context
   (`REVISION_OF` en `gameContext.ts`) cuando PokeAPI publique datos de
   movimientos específicos de una DLC: hoy ningún Pokémon real tiene
   `the-teal-mask`/`the-indigo-disk`/`the-isle-of-armor`/
@@ -174,7 +181,7 @@ no descartado por pereza ni por falta de tiempo:
   (verificado en vivo 2026-09-27). El plegado DLC→juego base sí se
   confirmó con datos reales en otro dominio (Pokédex regional de Pikachu,
   Fase 2E: `isle-of-armor` junto a `galar`).
-- [ ] 914 de 2222 objetos no tienen descripción en PokeAPI en ningún
+- Limitación de la fuente, no es una tarea · 914 de 2222 objetos no tienen descripción en PokeAPI en ningún
   idioma: limitación de la fuente, no un bug — sus tarjetas simplemente no
   muestran descripción.
 
@@ -183,11 +190,11 @@ no descartado por pereza ni por falta de tiempo:
 Fuera del alcance de Phase 2 por ser producto/herramienta futura, no
 deuda factual pendiente:
 
-- [ ] **C2 — PWA offline cache** (prioridad baja): Service Worker
+- Aplazada · **C2 — PWA offline cache** (prioridad baja): Service Worker
   compatible con Cloudflare Workers.
-- [ ] **C4 — Comparador ampliado** (prioridad baja): más de 2 Pokémon en
+- Aplazada · **C4 — Comparador ampliado** (prioridad baja): más de 2 Pokémon en
   `/[lang]/comparar/[p1]/[p2]`.
-- [ ] **C5 — Página de generaciones/regiones con mapa**.
+- Aplazada · **C5 — Página de generaciones/regiones con mapa**.
 - ~~**C1 — Inline type effectiveness calculator**~~ **Descartada en
   Pokepedia**: pertenece a PokeTypes (se mantiene solo el enlace).
 - ~~**C3 — Team Builder**~~ **Descartada en Pokepedia**: pertenece a
@@ -203,7 +210,7 @@ deuda factual pendiente:
 
 ## Pendientes (no relacionadas con Phase 2)
 
-- [ ] Optimizaciones adicionales de catálogos (tamaño del índice de
+- `ENG-10` · Optimizaciones adicionales de catálogos (tamaño del índice de
   búsqueda, marcado por fila en `/movimientos/`).
 
 ## Completados (legacy, pre-Phase 2)
